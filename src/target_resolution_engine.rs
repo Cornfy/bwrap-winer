@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::core_data_structures::{TargetCategory, TargetSpecification, SandboxContext, ResolvedWineEngine};
+use crate::core_data_structures::{TargetCategory, TargetSpecification, SandboxContext, ResolvedWineEngine, WineEngineAccessPolicy};
 use crate::file_system_utilities::{
     fs_absolute_path_secure,
     check_if_file_is_linux_native_elf,
@@ -433,6 +433,88 @@ fn disambiguate_target_intent_and_build_specification(
     }
 }
 
+/// 判断规范化后的入口是否已被基础只读文件系统覆盖。
+fn is_engine_covered_by_base_filesystem(binary_path: &Path) -> bool {
+    [
+        "/usr", "/etc", "/sys", "/proc",
+        "/bin", "/sbin", "/lib", "/lib64",
+    ].iter().any(|root| binary_path.starts_with(Path::new(root)))
+}
+
+/// 检查目录结构证据，拒绝指向 Runner 外部的符号链接。
+fn is_contained_runner_directory(path: &Path, runner_root: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .map(|resolved| resolved.is_dir() && resolved.starts_with(runner_root))
+        .unwrap_or(false)
+}
+
+/// 判断推导出的目录是否具备独立 Wine Runner 的基本结构。
+fn has_independent_runner_layout(
+    binary_path: &Path,
+    runner_root: &Path,
+) -> bool {
+    if !binary_path.starts_with(runner_root) {
+        return false;
+    }
+
+    let Some(binary_directory) = binary_path.parent() else {
+        return false;
+    };
+
+    let Some(wineserver) =
+        probe_engine_executable(&binary_directory.join("wineserver"))
+    else {
+        return false;
+    };
+
+    if !wineserver.starts_with(runner_root) || wineserver == binary_path {
+        return false;
+    }
+
+    [
+        "lib/wine",
+        "lib64/wine",
+        "files/lib/wine",
+        "files/lib64/wine",
+    ].iter().any(|relative| {
+        is_contained_runner_directory(
+            &runner_root.join(relative),
+            runner_root,
+        )
+    })
+}
+
+/// 将入口位置、Runner 结构与自动挂载授权统一结算。
+fn resolve_wine_engine_access_policy(
+    binary_path: &Path,
+    host_home: &Path,
+) -> WineEngineAccessPolicy {
+    if is_engine_covered_by_base_filesystem(binary_path) {
+        return WineEngineAccessPolicy::BaseFilesystem;
+    }
+
+    if let Some(runner_root) =
+        resolve_wine_runner_root_directory_from_binary_path(binary_path)
+    {
+        let prohibited =
+            crate::sandbox_mount_pipeline::
+                determine_if_path_is_prohibited_shared_system_directory(
+                    &runner_root,
+                    host_home,
+                );
+
+        // 禁止将宿主 HOME 的祖先目录识别为独立 Runner。
+        if !prohibited
+            && !host_home.starts_with(&runner_root)
+            && has_independent_runner_layout(binary_path, &runner_root)
+        {
+            return WineEngineAccessPolicy::RunnerDirectory(runner_root);
+        }
+    }
+
+    WineEngineAccessPolicy::ExecutableOnly
+}
+
 /// 统一结算 Wine 入口，后续阶段不再重复选择引擎。
 pub fn resolve_wine_engine(
     context: &SandboxContext,
@@ -472,12 +554,14 @@ pub fn resolve_wine_engine(
         std::process::exit(1);
     });
 
-    let runner_root =
-        resolve_wine_runner_root_directory_from_binary_path(&binary_path);
+    let access_policy = resolve_wine_engine_access_policy(
+        &binary_path,
+        &context.path_buf_representing_host_home_directory,
+    );
 
     ResolvedWineEngine {
         binary_path,
-        runner_root,
+        access_policy,
     }
 }
 
@@ -771,6 +855,291 @@ mod engine_resolution_tests {
         assert_eq!(
             fixture.resolve("wine", Some(&path)),
             Some(wine)
+        );
+    }
+}
+
+#[cfg(test)]
+mod engine_access_policy_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            loop {
+                let root = std::env::temp_dir().join(format!(
+                    "bwrap-winer-policy-test-{}-{}",
+                    std::process::id(),
+                    NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                ));
+
+                match fs::create_dir(&root) {
+                    Ok(()) => {
+                        return Self {
+                            root: fs::canonicalize(root).unwrap(),
+                        };
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("Cannot create fixture: {error}"),
+                }
+            }
+        }
+
+        fn executable(&self, relative: &str) -> PathBuf {
+            let path = self.root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(
+                &path,
+                fs::Permissions::from_mode(0o755),
+            ).unwrap();
+            path
+        }
+
+        fn directory(&self, relative: &str) -> PathBuf {
+            let path = self.root.join(relative);
+            fs::create_dir_all(&path).unwrap();
+            path
+        }
+
+        fn policy(&self, binary: &Path) -> WineEngineAccessPolicy {
+            resolve_wine_engine_access_policy(
+                binary,
+                &self.root.join("host-home"),
+            )
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn system_wine_uses_base_filesystem() {
+        assert_eq!(
+            resolve_wine_engine_access_policy(
+                Path::new("/usr/bin/wine"),
+                Path::new("/home/test-user"),
+            ),
+            WineEngineAccessPolicy::BaseFilesystem,
+        );
+    }
+
+    #[test]
+    fn base_filesystem_matching_is_component_aware() {
+        assert!(!is_engine_covered_by_base_filesystem(
+            Path::new("/usr-custom/bin/wine")
+        ));
+    }
+
+    #[test]
+    fn recognizes_standalone_runner() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/bin/wine");
+        f.executable("runner/bin/wineserver");
+        f.directory("runner/lib/wine");
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::RunnerDirectory(
+                f.root.join("runner")
+            ),
+        );
+    }
+
+    #[test]
+    fn recognizes_lib64_runner() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/bin/wine");
+        f.executable("runner/bin/wineserver");
+        f.directory("runner/lib64/wine");
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::RunnerDirectory(
+                f.root.join("runner")
+            ),
+        );
+    }
+
+    #[test]
+    fn recognizes_proton_files_layout() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/files/bin/wine");
+        f.executable("runner/files/bin/wineserver");
+        f.directory("runner/files/lib/wine");
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::RunnerDirectory(
+                f.root.join("runner")
+            ),
+        );
+    }
+
+    #[test]
+    fn recognizes_architecture_specific_bin_directory() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/bin-arm64/wine");
+        f.executable("runner/bin-arm64/wineserver");
+        f.directory("runner/lib/wine");
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::RunnerDirectory(
+                f.root.join("runner")
+            ),
+        );
+    }
+
+    #[test]
+    fn unknown_layout_mounts_executable_only() {
+        let f = Fixture::new();
+        let wine = f.executable("shared/bin/wine");
+        f.directory("shared/private");
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::ExecutableOnly,
+        );
+    }
+
+    #[test]
+    fn missing_wineserver_prevents_runner_mount() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/bin/wine");
+        f.directory("runner/lib/wine");
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::ExecutableOnly,
+        );
+    }
+
+    #[test]
+    fn missing_wine_library_prevents_runner_mount() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/bin/wine");
+        f.executable("runner/bin/wineserver");
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::ExecutableOnly,
+        );
+    }
+
+    #[test]
+    fn external_wineserver_symlink_prevents_runner_mount() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/bin/wine");
+        let external = f.executable("external/wineserver");
+        f.directory("runner/lib/wine");
+
+        symlink(
+            external,
+            f.root.join("runner/bin/wineserver"),
+        ).unwrap();
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::ExecutableOnly,
+        );
+    }
+
+    #[test]
+    fn external_library_symlink_prevents_runner_mount() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/bin/wine");
+        f.executable("runner/bin/wineserver");
+        f.directory("runner/lib");
+        let external = f.directory("external/wine");
+
+        symlink(
+            external,
+            f.root.join("runner/lib/wine"),
+        ).unwrap();
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::ExecutableOnly,
+        );
+    }
+
+    #[test]
+    fn internal_library_symlink_is_accepted() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/bin/wine");
+        f.executable("runner/bin/wineserver");
+        f.directory("runner/lib");
+        let internal = f.directory("runner/runtime/wine");
+
+        symlink(
+            internal,
+            f.root.join("runner/lib/wine"),
+        ).unwrap();
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::RunnerDirectory(
+                f.root.join("runner")
+            ),
+        );
+    }
+
+    #[test]
+    fn wineserver_alias_to_entry_is_not_structure_evidence() {
+        let f = Fixture::new();
+        let wine = f.executable("runner/bin/wine");
+        f.directory("runner/lib/wine");
+
+        symlink(
+            &wine,
+            f.root.join("runner/bin/wineserver"),
+        ).unwrap();
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::ExecutableOnly,
+        );
+    }
+
+    #[test]
+    fn host_home_cannot_be_runner_root() {
+        let f = Fixture::new();
+        let wine = f.executable("host-home/bin/wine");
+        f.executable("host-home/bin/wineserver");
+        f.directory("host-home/lib/wine");
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::ExecutableOnly,
+        );
+    }
+
+    #[test]
+    fn host_home_ancestor_cannot_be_runner_root() {
+        let f = Fixture::new();
+        let wine = f.executable("bin/wine");
+        f.executable("bin/wineserver");
+        f.directory("lib/wine");
+
+        assert_eq!(
+            f.policy(&wine),
+            WineEngineAccessPolicy::ExecutableOnly,
         );
     }
 }

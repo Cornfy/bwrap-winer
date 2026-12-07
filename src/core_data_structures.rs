@@ -60,10 +60,21 @@ pub struct TargetSpecification {
     pub vector_of_strings_representing_remaining_cli_arguments: Vec<String>,
 }
 
-/// 已完成路径结算的 Wine 引擎，供后续执行管线共享。
+/// Wine 引擎的自动文件系统访问策略。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WineEngineAccessPolicy {
+    /// 入口已由基础文件系统挂载覆盖。
+    BaseFilesystem,
+    /// 具有明确结构证据的独立 Runner。
+    RunnerDirectory(PathBuf),
+    /// 未识别布局，仅自动挂载执行入口。
+    ExecutableOnly,
+}
+
+/// 已完成路径与访问策略结算的 Wine 引擎。
 pub struct ResolvedWineEngine {
     pub binary_path: PathBuf,
-    pub runner_root: Option<PathBuf>,
+    pub access_policy: WineEngineAccessPolicy,
 }
 
 /// 挂载描述规范实体：用于将所有沙箱内外的数据流映射完全管线化。

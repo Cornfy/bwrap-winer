@@ -1,9 +1,8 @@
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 
-use crate::core_data_structures::{MountSpecification, SandboxContext, TargetCategory, TargetSpecification, ResolvedWineEngine};
+use crate::core_data_structures::{MountSpecification, SandboxContext, TargetCategory, TargetSpecification, ResolvedWineEngine, WineEngineAccessPolicy};
 use crate::file_system_utilities::fs_absolute_path_secure;
-use crate::sandbox_mount_pipeline::determine_if_path_is_prohibited_shared_system_directory;
 
 // ==========================================
 // 💡 命令行基础调度与帮助信息
@@ -246,49 +245,50 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     let boolean_flag_indicating_gst_plugin_path_injection_needed = pyramid.resolve_configuration_value("GST_PLUGIN_PATH", "").is_empty();
     let mut string_representing_sniffed_gst_plugin_path = String::new();
 
-    if let Some(path_buf_representing_inferred_runner_root) =
-        &resolved_wine_engine.runner_root
+    if let WineEngineAccessPolicy::RunnerDirectory(
+        path_buf_representing_inferred_runner_root
+    ) = &resolved_wine_engine.access_policy
     {
-        if !determine_if_path_is_prohibited_shared_system_directory(
-            path_buf_representing_inferred_runner_root,
-            &sandbox_context_representing_runtime_environment
-                .path_buf_representing_host_home_directory,
-        ) {
-            if boolean_flag_indicating_ld_library_path_injection_needed {
-                let mut vector_of_strings_representing_inferred_library_paths = Vec::new();
-                let array_of_strings_representing_potential_library_subdirectories = ["lib", "lib64", "files/lib", "files/lib64"];
-                
-                for string_slice_representing_library_subdirectory in array_of_strings_representing_potential_library_subdirectories {
-                    let path_buf_representing_potential_library_path = path_buf_representing_inferred_runner_root.join(string_slice_representing_library_subdirectory);
-                    if path_buf_representing_potential_library_path.exists() {
-                        vector_of_strings_representing_inferred_library_paths.push(path_buf_representing_potential_library_path.to_string_lossy().into_owned());
-                    }
-                }
+        if boolean_flag_indicating_ld_library_path_injection_needed {
+            let mut vector_of_strings_representing_inferred_library_paths = Vec::new();
+            let array_of_strings_representing_potential_library_subdirectories = ["lib", "lib64", "files/lib", "files/lib64"];
 
-                if !vector_of_strings_representing_inferred_library_paths.is_empty() {
-                    let string_representing_joined_ld_library_path = vector_of_strings_representing_inferred_library_paths.join(":");
-                    vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("--setenv"));
-                    vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("LD_LIBRARY_PATH"));
-                    vector_of_strings_representing_bubblewrap_command_arguments.push(string_representing_joined_ld_library_path);
+            for string_slice_representing_library_subdirectory in array_of_strings_representing_potential_library_subdirectories {
+                let path_buf_representing_potential_library_path = path_buf_representing_inferred_runner_root.join(string_slice_representing_library_subdirectory);
+                if std::fs::canonicalize(&path_buf_representing_potential_library_path)
+                    .map(|resolved| resolved.is_dir()
+                        && resolved.starts_with(path_buf_representing_inferred_runner_root))
+                    .unwrap_or(false) {
+                    vector_of_strings_representing_inferred_library_paths.push(path_buf_representing_potential_library_path.to_string_lossy().into_owned());
                 }
             }
 
-            if boolean_flag_indicating_gst_plugin_path_injection_needed {
-                let mut vector_of_strings_representing_inferred_gst_paths = Vec::new();
-                let array_of_strings_representing_potential_gst_subdirectories = [
-                    "lib/gstreamer-1.0", "lib64/gstreamer-1.0", "files/lib/gstreamer-1.0", "files/lib64/gstreamer-1.0"
-                ];
-                
-                for string_slice_representing_gst_subdirectory in array_of_strings_representing_potential_gst_subdirectories {
-                    let path_buf_representing_potential_gst_path = path_buf_representing_inferred_runner_root.join(string_slice_representing_gst_subdirectory);
-                    if path_buf_representing_potential_gst_path.exists() {
-                        vector_of_strings_representing_inferred_gst_paths.push(path_buf_representing_potential_gst_path.to_string_lossy().into_owned());
-                    }
-                }
+            if !vector_of_strings_representing_inferred_library_paths.is_empty() {
+                let string_representing_joined_ld_library_path = vector_of_strings_representing_inferred_library_paths.join(":");
+                vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("--setenv"));
+                vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("LD_LIBRARY_PATH"));
+                vector_of_strings_representing_bubblewrap_command_arguments.push(string_representing_joined_ld_library_path);
+            }
+        }
 
-                if !vector_of_strings_representing_inferred_gst_paths.is_empty() {
-                    string_representing_sniffed_gst_plugin_path = vector_of_strings_representing_inferred_gst_paths.join(":");
+        if boolean_flag_indicating_gst_plugin_path_injection_needed {
+            let mut vector_of_strings_representing_inferred_gst_paths = Vec::new();
+            let array_of_strings_representing_potential_gst_subdirectories = [
+                "lib/gstreamer-1.0", "lib64/gstreamer-1.0", "files/lib/gstreamer-1.0", "files/lib64/gstreamer-1.0"
+            ];
+
+            for string_slice_representing_gst_subdirectory in array_of_strings_representing_potential_gst_subdirectories {
+                let path_buf_representing_potential_gst_path = path_buf_representing_inferred_runner_root.join(string_slice_representing_gst_subdirectory);
+                if std::fs::canonicalize(&path_buf_representing_potential_gst_path)
+                    .map(|resolved| resolved.is_dir()
+                        && resolved.starts_with(path_buf_representing_inferred_runner_root))
+                    .unwrap_or(false) {
+                    vector_of_strings_representing_inferred_gst_paths.push(path_buf_representing_potential_gst_path.to_string_lossy().into_owned());
                 }
+            }
+
+            if !vector_of_strings_representing_inferred_gst_paths.is_empty() {
+                string_representing_sniffed_gst_plugin_path = vector_of_strings_representing_inferred_gst_paths.join(":");
             }
         }
     }

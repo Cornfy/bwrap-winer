@@ -22,9 +22,11 @@
 # If omitted, it defaults to: ~/.local/share/bwrap-winer/sandboxes
 ; WINER_DATA_ROOT = "~/.local/share/bwrap-winer/sandboxes"
 
-# Absolute path to a custom Wine binary required for this application.
-# The tool automatically backtracks the parent path, auto-mounts the root,
-# and injects the appropriate LD_LIBRARY_PATH!
+# Wine executable path or command name resolved through the host PATH.
+# Recognized independent Wine runners are automatically mounted read-only,
+# with automatic library path discovery.
+# Unrecognized layouts receive an executable-only read-only mount.
+# Use WINER_RO_BIND to expose additional required dependencies.
 ; WINER_WINE_PATH = "/path/to/your/custom/wine/bin/wine"
 
 # Network Isolation: 
@@ -84,8 +86,9 @@ WINER_GAMEMODE = "0"
 ; WINER_BIND = "/home/user/Downloads,/mnt/data/Mods:/home/user/Mods"
 
 # Read-Only Bind Mounts: High security, prevents sandbox modifications (comma-separated, same syntax).
-# 💡 NOTE: Custom Wine/Proton engines specified via WINER_WINE_PATH are automatically
-#    auto-mounted as read-only. You do NOT need to specify them here!
+# Recognized independent Wine runners are automatically mounted read-only.
+# Additional dependencies of unrecognized or nonstandard runner layouts
+# can be explicitly exposed here.
 ; WINER_RO_BIND = ""
 
 # Directory Penetration Depth:

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::core_data_structures::{
-    MountSpecification, SandboxContext, TargetCategory, TargetSpecification, ResolvedWineEngine,
+    MountSpecification, SandboxContext, TargetCategory, TargetSpecification, ResolvedWineEngine, WineEngineAccessPolicy,
 };
 use crate::file_system_utilities::{
     fs_absolute_path_secure,
@@ -154,25 +154,29 @@ pub fn collect_mount_specifications(
         }
     }
 
-    if let Some(runner_root) = &resolved_wine_engine.runner_root {
-        if determine_if_path_is_prohibited_shared_system_directory(
-            runner_root,
-            &sandbox_context_representing_runtime_environment
-                .path_buf_representing_host_home_directory,
-        ) {
+    // 消费已结算的引擎访问策略，不再重复推导挂载范围。
+    let engine_mount_source = match &resolved_wine_engine.access_policy {
+        WineEngineAccessPolicy::BaseFilesystem => None,
+
+        WineEngineAccessPolicy::RunnerDirectory(root) => Some(root),
+
+        WineEngineAccessPolicy::ExecutableOnly => {
             eprintln!(
-                "[bwrap-winer] NOTICE: Skipping automatic bind of shared Runner root {:?}.",
-                runner_root
+                "[bwrap-winer] NOTICE: Unrecognized Wine Runner layout. Mounting only the executable: {:?}. Use WINER_RO_BIND for additional dependencies.",
+                resolved_wine_engine.binary_path
             );
-        } else {
-            vector_of_mount_specifications.push(MountSpecification {
-                path_buf_representing_host_source: runner_root.clone(),
-                path_buf_representing_container_destination: runner_root.clone(),
-                boolean_flag_indicating_readonly: true,
-                boolean_flag_indicating_try_only: false,
-                boolean_flag_indicating_host_directory_creation_allowed: false,
-            });
+            Some(&resolved_wine_engine.binary_path)
         }
+    };
+
+    if let Some(source) = engine_mount_source {
+        vector_of_mount_specifications.push(MountSpecification {
+            path_buf_representing_host_source: source.clone(),
+            path_buf_representing_container_destination: source.clone(),
+            boolean_flag_indicating_readonly: true,
+            boolean_flag_indicating_try_only: false,
+            boolean_flag_indicating_host_directory_creation_allowed: false,
+        });
     }
 
     // ==========================================

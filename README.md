@@ -11,10 +11,10 @@ We adhere strictly to the UNIX philosophy: *"Do one thing and do it well."*
 - **Zero-Flags Architecture**: No complex CLI flags. All command-line arguments passed to `bwrap-winer` after the executable are forwarded directly to the sandboxed Wine application.
 - **Dynamic Configuration Pyramid**: Resolves configurations hierarchically:
   `Environment Variables -> Local Sandbox Meta (TOML) -> User Config (TOML) -> Global Config (TOML) -> Defaults`.
-- **Custom Engine Auto-Mounting**: Specify a custom Wine binary via `WINER_WINE_PATH`. The tool automatically identifies its root (supporting standard Wine & Proton layouts), binds it read-only, and injects correct library paths dynamically.
-- **Shared Path Exclusion**: Prevents auto-mounting broad shared directories (e.g., `/usr`, `/opt`, `/mnt`, `$HOME`) to maintain strict security boundaries.
-- **Process Lifecycle Binding**: Forces `--die-with-parent` in Bubblewrap. If the sandbox or parent process dies, all background `wineserver` and subprocesses are terminated immediately by the kernel.
-- **Security-First**: Blocks execution of native Linux ELF binaries inside the sandbox, ensuring it functions strictly as a Wine proxy.
+- **Custom Engine Auto-Mounting**: Specify a Wine executable path or command name via `WINER_WINE_PATH`. Recognized independent runners are mounted read-only with automatic library path discovery. Unrecognized layouts receive an executable-only mount, with additional dependencies configurable through `WINER_RO_BIND`.
+- **Shared Path Exclusion**: Restricts automatic mounting of designated shared directories (e.g., `/usr`, `/opt`, `/mnt`, `$HOME`) to reduce unintended host filesystem exposure.
+- **Process Lifecycle Binding**: Uses Bubblewrap `--die-with-parent` to couple the sandbox lifecycle to its parent process.
+- **Target Validation**: Rejects native Linux ELF binaries when supplied as physical application targets, while preserving Wine engine and multicall execution.
 
 ---
 
@@ -43,7 +43,7 @@ All keys can be declared either as host environment variables or as key-value pa
 | `WINER_EXE_PATH` | Empty | Target executable file path (can substitute CLI argument). |
 | `WINER_EXE_ARGS` | Empty | Arguments to pass to the target executable. |
 | `WINER_EXE_PRE` | Empty | Custom launcher prefix command chain (e.g., `~/patch/patcher.exe`). |
-| `WINER_WINE_PATH` | `wine` | Custom Wine binary path to use instead of system 'wine'. |
+| `WINER_WINE_PATH` | `wine` | Wine executable path or command name resolved through the host PATH. |
 | `WINER_ID` | Auto-Hash | Explicit override for the unique sandbox identifier. |
 | `WINER_DATA_ROOT` | XDG default | Alternative root directory path for sandboxes storage. |
 | `WINER_NET` | `1` | Network access control: '1' (shared, default) or '0' (disconnected). |
@@ -67,11 +67,21 @@ Run an installer or application transparently:
 bwrap-winer WeChatSetup.exe
 ```
 
-### 2. Run with Custom Engine (Proton/Lutris)
-`bwrap-winer` will dynamically discover the root structure of the runner and mount it safely:
+### 2. Run with a Custom Wine Engine
+`bwrap-winer` recognizes independent Wine runner layouts and mounts their roots read-only:
 ```bash
 bwrap-winer /home/user/runners/wine-version/bin/wine WeChatSetup.exe
 ```
+
+Wine executables located inside Proton-style directory layouts can also be
+recognized. This does not imply support for the Proton launcher or its full
+runtime environment.
+
+For unrecognized runner layouts, only the executable is automatically mounted.
+Use `WINER_RO_BIND` to expose additional dependencies when necessary.
+
+Runner recognition is a structural heuristic, not a security certification.
+Only use runners and explicitly shared directories that you trust.
 
 ### 3. Or you can run like this:
 `bwrap-winer` will not alter the original behavior of `wine`
