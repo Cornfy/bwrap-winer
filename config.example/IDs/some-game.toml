@@ -2,29 +2,32 @@
 # 🛠️ bwrap-winer - Master Reference Configuration Template
 # =====================================================================
 # Notes:
-# 1. This file follows the flat TOML specification (KEY = "VALUE").
-# 2. Both '#' and ';' are supported for full-line and trailing comments.
-# 3. Any key-value pair NOT starting with "WINER_" will be automatically
-#    injected into the sandbox environment as an environment variable.
+# 1. This file uses a custom flat, TOML-like format (KEY = "VALUE").
+#    Full TOML syntax is not supported.
+# 2. Both '#' and ';' are supported as comment markers.
+#    Avoid these characters inside values, even when quoted.
+# 3. Configured keys not starting with "WINER_" are injected into
+#    the sandbox environment.
 #
-# ⚠️ WARNING: Content inside quotes is treated as a literal string.
-#    Shell expansions like '$HOME' are NOT supported.
+# WARNING: Shell expansion and shell-style argument parsing are not supported.
+#    Expressions such as '$HOME' are not expanded.
 #
 # 💡 NOTE: Leading '~' or '~/' is automatically expanded to your $HOME directory.
 
 
 # [Target Application, Launcher Prefixes & Arguments]
-# Explicit override for the unique sandbox identifier.
-# Defaults to a short hash computed from the EXE path or WINEPREFIX.
-WINER_ID = "some-game"
+# Select this profile using:
+# WINER_ID=some-game bwrap-winer
+#
+# Sandbox identity is resolved before this profile is loaded.
 
-# Custom launcher prefix command chain (e.g., '~/patch/patcher.exe').
+# Configured launcher prefix commands, split on whitespace.
 ; WINER_EXE_PRE = "~/patch/patcher.exe"
 
-# Absolute host path to the target Windows executable file.
+# Configured execution entry: physical path or virtual Wine command.
 WINER_EXE_PATH = "/mnt/Games/some-game/game.exe"
 
-# Command-line arguments passed to the target Windows executable.
+# Configured execution arguments, split on whitespace.
 ; WINER_EXE_ARGS = "-nofbo -high -windowed"
 
 
@@ -45,10 +48,14 @@ WINER_GAMEMODE = "1"
 #   2. Redirect Mode: Colon-separated (e.g., "/host_dir:/container_dir"). Maps to a different location.
 ; WINER_BIND = "/mnt/GameMods/some-game-mod-dir"
 
-# Read-Only Bind Mounts: High security, prevents sandbox modifications (comma-separated, same syntax).
-# 💡 NOTE: Custom Wine/Proton engines specified via WINER_WINE_PATH are automatically
-#    auto-mounted as read-only. You do NOT need to specify them here!
+# Read-Only Bind Mounts: Restrict writes through the specified mappings.
+# Recognized independent Wine runners are automatically mounted read-only.
+# Unrecognized layouts may require additional explicit dependency mounts.
 ; WINER_RO_BIND = ""
+
+# This example explicitly grants access to a multi-file game directory.
+# The general default is zero penetration.
+WINER_PENETRATE = "1"
 
 # Wine Prefix
 ; WINEPREFIX = '~/Games/prefixes/some-game_prefix'

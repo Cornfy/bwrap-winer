@@ -1,7 +1,8 @@
+use crate::core_data_structures::PrimaryTargetExecutionPlan;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 
-use crate::core_data_structures::{MountSpecification, SandboxContext, TargetCategory, TargetSpecification, ResolvedWineEngine, WineEngineAccessPolicy};
+use crate::core_data_structures::{MountSpecification, SandboxContext, TargetSpecification, ResolvedWineEngine, WineEngineAccessPolicy};
 use crate::file_system_utilities::fs_absolute_path_secure;
 
 // ==========================================
@@ -14,9 +15,9 @@ pub fn print_bwrap_winer_help_information() {
     println!("A lightweight, zero-flag Unix-style sandbox proxy utilizing bubblewrap.");
     println!();
     println!("USAGE:");
-    println!("    bwrap-winer <executable.exe> [arguments...]");
-    println!("    bwrap-winer [prefix_commands...] <executable.exe> [arguments...]");
-    println!("    bwrap-winer /path/to/wine [prefix_commands...] <executable.exe> [arguments...]");
+    println!("    bwrap-winer PROGRAM [ARGUMENTS...]");
+    println!("    bwrap-winer wine PROGRAM [ARGUMENTS...]");
+    println!("    bwrap-winer /path/to/wine PROGRAM [ARGUMENTS...]");
     println!("    WINER_ID=my_custom_sandbox_id bwrap-winer");
     println!("    bwrap-winer --list");
     println!("    bwrap-winer -h | --help");
@@ -35,9 +36,9 @@ pub fn print_bwrap_winer_help_information() {
     println!("    Runtime Meta   $XDG_DATA_HOME/bwrap-winer/sandboxes/[WINER_ID]/winer_meta.toml");
     println!();
     println!("SUPPORTED CONFIGURATION KEYS & ENVIRONMENT VARIABLES:");
-    println!("    WINER_EXE_PATH   Target executable file path (can substitute CLI argument).");
+    println!("    WINER_EXE_PATH   Configured execution entry when no positional arguments are supplied.");
     println!("    WINER_EXE_ARGS   Arguments to pass to the target executable.");
-    println!("    WINER_EXE_PRE    Custom launcher prefix command chain (e.g., '~/patch/patcher.exe').");
+    println!("    WINER_EXE_PRE    Configured launcher prefix command chain (e.g., '~/patch/patcher.exe').");
     println!("    WINER_WINE_PATH  Custom Wine binary path to use instead of system 'wine'.");
     println!("    WINER_ID         Explicit override for the unique sandbox identifier.");
     println!("    WINER_DATA_ROOT  Alternative root directory path for sandboxes storage.");
@@ -46,7 +47,7 @@ pub fn print_bwrap_winer_help_information() {
     println!("    WINER_IPC        IPC namespace sharing: '1' (shared, default) or '0' (isolated with performance warning).");
     println!("    WINER_DEV        Input hardware pass-through: '1' (full /dev bind, default) or '0' (DRI & NVIDIA only).");
     println!("    WINER_DESKTOP    Virtual desktop resolution wrapper (e.g., '1920x1080', '1280x720', default: disabled).");
-    println!("    WINER_PENETRATE  File mounting penetration depth: '0' (file-only), '1' (parent, default), or 'n' (n-th parent).");
+    println!("    WINER_PENETRATE  Automatic filesystem penetration: '0' (ephemeral file-only execution, default), '1' (parent), or 'n' (up to n parent levels).");
     println!("    WINER_GAMEMODE   GameMode high-performance wrapping: '1' (enable gamemoderun) or '0' (disabled, default).");
     println!("    WINER_BIND       Comma-separated read-write paths to mount (e.g., /host_dir:/sandbox_dir).");
     println!("    WINER_RO_BIND    Comma-separated read-only paths to mount (e.g., /host_dir:/sandbox_dir).");
@@ -106,6 +107,7 @@ pub fn handle_list_command_if_needed(
 pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     sandbox_context_representing_runtime_environment: SandboxContext,
     target_specification_representing_validated_execution: TargetSpecification,
+    primary_target_execution_plan_representing_resolved_sandbox_paths: PrimaryTargetExecutionPlan,
     vector_of_strings_representing_sorted_directories_to_create: Vec<String>,
     vector_of_verified_mount_specifications: Vec<MountSpecification>,
     resolved_wine_engine: ResolvedWineEngine,
@@ -214,6 +216,67 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     
     for string_representing_key in vector_of_all_configuration_keys {
         if !string_representing_key.starts_with("WINER_") || string_representing_key == "WINER_EXE_PATH" {
+            // WINER_EXE_PATH 必须与实际传递给 Wine 的物理主目标路径一致。
+            if string_representing_key == "WINER_EXE_PATH"
+                && primary_target_execution_plan_representing_resolved_sandbox_paths
+                    .option_representing_host_absolute_path_to_primary_target_executable
+                    .is_some()
+            {
+                vector_of_strings_representing_bubblewrap_command_arguments.push(
+                    String::from("--setenv"),
+                );
+                vector_of_strings_representing_bubblewrap_command_arguments.push(
+                    String::from("WINER_EXE_PATH"),
+                );
+                vector_of_strings_representing_bubblewrap_command_arguments.push(
+                    primary_target_execution_plan_representing_resolved_sandbox_paths
+                        .string_representing_primary_target_argument_inside_sandbox
+                        .clone(),
+                );
+                continue;
+            }
+
+
+            // WINEPREFIX 注入路径必须与挂载及一致性验证语义相同。
+            if string_representing_key == "WINEPREFIX" {
+                let configured_wine_prefix =
+                    pyramid.resolve_configuration_value("WINEPREFIX", "");
+
+                let expected_host_wine_prefix =
+                    if configured_wine_prefix.is_empty() {
+                        path_buf_representing_canonicalized_sandbox_home
+                            .join(".wine")
+                    } else {
+                        fs_absolute_path_secure(
+                            Path::new(&configured_wine_prefix),
+                        )
+                    };
+
+                let container_wine_prefix =
+                    if let Ok(relative_subpath) =
+                        expected_host_wine_prefix.strip_prefix(
+                            &path_buf_representing_canonicalized_sandbox_home,
+                        )
+                    {
+                        sandbox_context_representing_runtime_environment
+                            .path_buf_representing_host_home_directory
+                            .join(relative_subpath)
+                    } else {
+                        expected_host_wine_prefix
+                    };
+
+                vector_of_strings_representing_bubblewrap_command_arguments
+                    .push(String::from("--setenv"));
+
+                vector_of_strings_representing_bubblewrap_command_arguments
+                    .push(String::from("WINEPREFIX"));
+
+                vector_of_strings_representing_bubblewrap_command_arguments
+                    .push(container_wine_prefix.to_string_lossy().into_owned());
+
+                continue;
+            }
+
             let mut string_representing_resolved_value = pyramid.resolve_configuration_value(&string_representing_key, "");
             if !string_representing_resolved_value.is_empty() {
                 // 如果 WINEPREFIX/EXE_PATH 落在沙箱内部，需进行容器内路径转换，保证其投射到假的 $HOME 中
@@ -305,30 +368,16 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     // 4. v0.3.0 意图级目标分发与指令完美缝合组装
     // ==========================================
 
-    // 第一层分发：CWD 工作目录
-    let path_buf_representing_target_working_directory = match &target_specification_representing_validated_execution.target_category_enum_representing_execution_type {
-        TargetCategory::PhysicalWindowsExecutable { path_buf_representing_host_absolute_path } => {
-            path_buf_representing_host_absolute_path.parent()
-                .map(|parent| parent.to_path_buf())
-                .unwrap_or_else(|| sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory.clone())
-        },
-        _ => sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory.clone() // 虚拟命令保底切换到安全的 $HOME
-    };
-    
-    // CWD 清洗投影
-    let path_buf_representing_canonicalized_cwd = fs_absolute_path_secure(&path_buf_representing_target_working_directory);
-    let mut string_representing_target_working_directory_path = path_buf_representing_canonicalized_cwd.to_string_lossy().into_owned();
-    
-    if path_buf_representing_canonicalized_cwd.starts_with(&path_buf_representing_canonicalized_sandbox_home) {
-        if let Ok(path_slice_representing_relative_subpath) = path_buf_representing_canonicalized_cwd.strip_prefix(&path_buf_representing_canonicalized_sandbox_home) {
-            let path_buf_representing_in_container_path = sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory.join(path_slice_representing_relative_subpath);
-            string_representing_target_working_directory_path = path_buf_representing_in_container_path.to_string_lossy().into_owned();
-        }
-    }
-    
-    vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("--chdir"));
-    vector_of_strings_representing_bubblewrap_command_arguments.push(string_representing_target_working_directory_path);
-
+    // 消费已经统一结算的沙箱内部工作目录。
+    vector_of_strings_representing_bubblewrap_command_arguments.push(
+        String::from("--chdir"),
+    );
+    vector_of_strings_representing_bubblewrap_command_arguments.push(
+        primary_target_execution_plan_representing_resolved_sandbox_paths
+            .path_buf_representing_working_directory_inside_sandbox
+            .to_string_lossy()
+            .into_owned(),
+    );
 
     // 第二层分发：沙箱内部实际执行参数流 (Inner Command Stream)
     let mut vector_of_strings_representing_sandbox_inner_command_execution: Vec<String> = Vec::new();
@@ -346,32 +395,12 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
         vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_prefix);
     }
     
-    // d. 目标形态决算 (Target Category Settlement)
-    match &target_specification_representing_validated_execution.target_category_enum_representing_execution_type {
-        TargetCategory::WineMulticallTool { string_representing_subcommand_name } => {
-            vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_subcommand_name.clone());
-        },
-        TargetCategory::VirtualWineCommand { string_representing_command_name } => {
-            vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_command_name.clone());
-        },
-        TargetCategory::PhysicalWindowsExecutable { path_buf_representing_host_absolute_path } => {
-            // 对物理 EXE 进行投影路径转化
-            let path_buf_representing_canonicalized_target = fs_absolute_path_secure(path_buf_representing_host_absolute_path);
-            let mut string_representing_final_target_path = path_buf_representing_canonicalized_target.to_string_lossy().into_owned();
-            
-            if path_buf_representing_canonicalized_target.starts_with(&path_buf_representing_canonicalized_sandbox_home) {
-                if let Ok(path_slice_representing_relative_subpath) = path_buf_representing_canonicalized_target.strip_prefix(&path_buf_representing_canonicalized_sandbox_home) {
-                    let path_buf_representing_in_container_path = sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory.join(path_slice_representing_relative_subpath);
-                    string_representing_final_target_path = path_buf_representing_in_container_path.to_string_lossy().into_owned();
-                }
-            }
-            vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_final_target_path);
-        },
-        TargetCategory::HostLinuxExecutableBlock => {
-            std::process::exit(1); // 故障保险，绝对拦截
-        }
-    }
-    
+    // d. 消费已经统一结算的沙箱内部主目标参数。
+    vector_of_strings_representing_sandbox_inner_command_execution.push(
+        primary_target_execution_plan_representing_resolved_sandbox_paths
+            .string_representing_primary_target_argument_inside_sandbox,
+    );
+
     // e. 原样透传目标参数 (Target Arguments Passthrough)
     // 💡 架构设计说明：
     // 阶段 3 的 remaining_cli_arguments 在【模式 A (CLI直通)】下已包含所有 CLI 传入的参数；

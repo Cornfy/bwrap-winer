@@ -1,6 +1,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// 沙箱内部专用于外部主目标程序零穿透执行的临时运行目录。
+/// 由独立的 /tmp tmpfs 提供存储，不属于沙箱持久化数据。
+pub const ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX: &str =
+    "/tmp/bwrap-winer/runtime";
+
+
 // ==========================================
 // 🎯 目标分类枚举 (Target Classification Enum)
 // ==========================================
@@ -38,6 +44,30 @@ pub enum TargetCategory {
 // 🧱 核心结构体定义 (Core Data Structures)
 // ==========================================
 
+/// 次级资源对应的原始参数集合类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondaryResourceArgumentOrigin {
+    LauncherPrefixArgument,
+    RemainingExecutionArgument,
+}
+
+/// 已发现的次级物理资源及其对应的原始参数位置。
+/// 资源发现阶段仅建立关联，不负责挂载授权或参数改写。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredSecondaryResource {
+    pub secondary_resource_argument_origin_representing_argument_collection:
+        SecondaryResourceArgumentOrigin,
+
+    pub unsigned_integer_representing_argument_index_within_collection:
+        usize,
+
+    pub string_representing_original_resource_argument:
+        String,
+
+    pub path_buf_representing_canonicalized_host_resource_file:
+        PathBuf,
+}
+
 /// 目标可执行文件及衍生状态的解析结果实体 (v0.3.0 升级版)。
 /// 负责在“多参数物理探针扫描器”完成后，向后续管线传递所有必要信息。
 pub struct TargetSpecification {
@@ -50,14 +80,36 @@ pub struct TargetSpecification {
     // 自动收集的前缀指令链 (如 ["explorer", "/desktop=1080p"])
     pub vector_of_strings_representing_launcher_prefix_commands: Vec<String>,
     
-    // 自动收集的后续物理文件父目录，用于追加穿透挂载 (应对 Mod/补丁 启动多 EXE 场景)
-    pub vector_of_path_bufs_representing_secondary_penetration_mount_sources: Vec<PathBuf>,
+    // 完成参数结构调整后统一发现的次级物理资源及其参数位置。
+    // 具体挂载权限与沙箱内部路径由后续执行规划阶段独立结算。
+    pub vector_of_discovered_secondary_resources: Vec<DiscoveredSecondaryResource>,
     
     // 强类型意图结算分类
     pub target_category_enum_representing_execution_type: TargetCategory,
     
     // 剩余的目标执行参数
     pub vector_of_strings_representing_remaining_cli_arguments: Vec<String>,
+}
+
+/// 主目标程序在沙箱内部的统一执行规划。
+/// 将宿主物理来源、沙箱执行参数和沙箱工作目录明确分离，
+/// 避免挂载管线与最终执行构建器分别推导目标路径。
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrimaryTargetExecutionPlan {
+    /// 宿主机上主目标程序的原始绝对物理路径。
+    /// Wine 虚拟命令及多路复用工具不具有独立的主目标物理文件。
+    pub option_representing_host_absolute_path_to_primary_target_executable: Option<PathBuf>,
+
+    /// 最终传递给 Wine 的沙箱内部主目标参数。
+    /// 可以是沙箱内的物理程序路径，也可以是 Wine 虚拟命令。
+    pub string_representing_primary_target_argument_inside_sandbox: String,
+
+    /// Bubblewrap 在启动 Wine 前切换至的沙箱内部工作目录。
+    pub path_buf_representing_working_directory_inside_sandbox: PathBuf,
+
+    /// 主目标程序经过自动穿透安全授权后生成的挂载规格。
+    /// 沙箱内部已有文件及非物理 Wine 命令不需要额外挂载。
+    pub option_representing_automatic_mount_specification_for_primary_target: Option<MountSpecification>,
 }
 
 /// Wine 引擎的自动文件系统访问策略。
@@ -77,13 +129,46 @@ pub struct ResolvedWineEngine {
     pub access_policy: WineEngineAccessPolicy,
 }
 
+/// 挂载规格的授权来源，用于明确区分不同文件系统访问授权。
+/// 来源分类独立于挂载权限、失败处理及宿主目录创建策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountSpecificationOrigin {
+    PrimaryTargetEphemeralRelocation,
+    PrimaryTargetAutomaticPenetration,
+    SecondaryResourceAutomaticPenetration,
+    WineEngineAutomaticAccess,
+    ExplicitWinePrefixAccess,
+    UserExplicitReadWriteMount,
+    UserExplicitReadOnlyMount,
+    HostRuntimeIntegration,
+}
+
 /// 挂载描述规范实体：用于将所有沙箱内外的数据流映射完全管线化。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountSpecification {
+
+    pub mount_specification_origin_representing_authorization_source:
+        MountSpecificationOrigin,
+
     pub path_buf_representing_host_source: PathBuf,
     pub path_buf_representing_container_destination: PathBuf,
     pub boolean_flag_indicating_readonly: bool,
     pub boolean_flag_indicating_try_only: bool,
     pub boolean_flag_indicating_host_directory_creation_allowed: bool,
+}
+
+
+/// 根据最终挂载清单反向解析得到的宿主资源访问描述。
+/// 此结构描述规划中的路径映射，不代表内核实际挂载状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedContainerPathBacking {
+    pub path_buf_representing_effective_host_source: PathBuf,
+
+    pub boolean_flag_indicating_effective_mount_readonly: bool,
+
+    /// None 表示来源于基础文件系统或持久化 HOME 映射。
+    pub option_representing_effective_mount_authorization_origin:
+        Option<MountSpecificationOrigin>,
 }
 
 /// 配置金字塔实体：在初始化时已将全局、用户、沙箱、环境变量 4 层配置
@@ -94,6 +179,15 @@ pub struct ConfigurationPyramid {
 }
 
 impl ConfigurationPyramid {
+    /// 统一结算自动文件系统穿透深度。
+    /// 未配置或配置值无效时，采用最小自动访问授权。
+    pub fn resolve_automatic_filesystem_penetration_depth(&self) -> usize {
+        self.resolve_configuration_value("WINER_PENETRATE", "0")
+            .parse::<usize>()
+            .unwrap_or(0)
+    }
+
+
     /// 构造函数：执行金字塔合并逻辑
     pub fn new(
         hash_map_representing_global_config: HashMap<String, String>,
@@ -160,5 +254,71 @@ impl SandboxContext {
             eprintln!("[bwrap-winer] CRITICAL ERROR: Failed to create sandbox persistence directory: {:?}", error_representing_failed_directory_creation);
             std::process::exit(1);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod automatic_filesystem_penetration_depth_tests {
+    use super::*;
+
+    fn resolve_depth(configured_value: Option<&str>) -> usize {
+        let mut configuration = std::collections::HashMap::new();
+
+        if let Some(value) = configured_value {
+            configuration.insert(
+                String::from("WINER_PENETRATE"),
+                value.to_string(),
+            );
+        }
+
+        let pyramid = ConfigurationPyramid {
+            merged_configuration_map: configuration,
+        };
+
+        pyramid.resolve_automatic_filesystem_penetration_depth()
+    }
+
+    #[test]
+    fn missing_configuration_defaults_to_zero() {
+        assert_eq!(resolve_depth(None), 0);
+    }
+
+    #[test]
+    fn explicit_zero_is_preserved() {
+        assert_eq!(resolve_depth(Some("0")), 0);
+    }
+
+    #[test]
+    fn explicit_one_is_preserved() {
+        assert_eq!(resolve_depth(Some("1")), 1);
+    }
+
+    #[test]
+    fn explicit_positive_depth_is_preserved() {
+        assert_eq!(resolve_depth(Some("3")), 3);
+    }
+
+    #[test]
+    fn empty_configuration_defaults_to_zero() {
+        assert_eq!(resolve_depth(Some("")), 0);
+    }
+
+    #[test]
+    fn invalid_configuration_defaults_to_zero() {
+        assert_eq!(resolve_depth(Some("invalid")), 0);
+    }
+
+    #[test]
+    fn negative_configuration_defaults_to_zero() {
+        assert_eq!(resolve_depth(Some("-1")), 0);
+    }
+
+    #[test]
+    fn overflowing_configuration_defaults_to_zero() {
+        assert_eq!(
+            resolve_depth(Some("999999999999999999999999999999999999999")),
+            0,
+        );
     }
 }

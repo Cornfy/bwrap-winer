@@ -1,7 +1,15 @@
+use crate::file_system_utilities::{
+    normalize_absolute_container_mount_destination,
+    resolve_container_mount_destination_without_host_canonicalization,
+};
+use crate::core_data_structures::DiscoveredSecondaryResource;
+use crate::core_data_structures::MountSpecificationOrigin;
+use crate::core_data_structures::ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX;
+use crate::core_data_structures::PrimaryTargetExecutionPlan;
 use std::path::{Path, PathBuf};
 
 use crate::core_data_structures::{
-    MountSpecification, SandboxContext, TargetCategory, TargetSpecification, ResolvedWineEngine, WineEngineAccessPolicy,
+    MountSpecification, SandboxContext, TargetSpecification, ResolvedWineEngine, WineEngineAccessPolicy,
 };
 use crate::file_system_utilities::{
     fs_absolute_path_secure,
@@ -44,94 +52,497 @@ pub fn determine_if_path_is_prohibited_shared_system_directory(
 // 🚀 核心挂载规格收集器 (Mount Specification Collector)
 // ==========================================
 
+
+/// 解析显式挂载的容器目的地，禁止宿主物理路径解析介入。
+fn resolve_explicit_container_mount_destination_or_terminate(
+    path_slice_representing_raw_container_mount_destination: &Path,
+) -> PathBuf {
+    resolve_container_mount_destination_without_host_canonicalization(
+        path_slice_representing_raw_container_mount_destination,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!(
+            "[bwrap-winer] CRITICAL ERROR: Invalid container mount destination {:?}: {}",
+            path_slice_representing_raw_container_mount_destination,
+            error,
+        );
+        std::process::exit(1);
+    })
+}
+
+/// 为已发现的物理文件结算自动挂载范围。
+/// 资源发现与访问授权相互独立。
+pub(crate) fn resolve_automatic_resource_mount(
+    resource_file: &Path,
+    penetrate_depth: usize,
+    host_home: &Path,
+    sandbox_home: &Path,
+    try_only: bool,
+    mount_specification_origin_representing_authorization_source:
+        MountSpecificationOrigin,
+) -> Option<MountSpecification> {
+    if !resource_file.is_absolute() || resource_file.starts_with(sandbox_home) {
+        return None;
+    }
+
+    let mut source = resource_file.to_path_buf();
+    let mut readonly = true;
+
+    for _ in 0..penetrate_depth {
+        let Some(parent) = source.parent() else {
+            break;
+        };
+
+        if determine_if_path_is_prohibited_shared_system_directory(
+            parent, host_home,
+        ) || host_home.starts_with(parent)
+            || sandbox_home.starts_with(parent)
+        {
+            eprintln!(
+                "[bwrap-winer] SECURITY SHIELD: Stopping automatic penetration at {:?}.",
+                source,
+            );
+            break;
+        }
+
+        source = parent.to_path_buf();
+        readonly = false;
+    }
+
+    Some(MountSpecification {
+        mount_specification_origin_representing_authorization_source,
+
+        path_buf_representing_host_source: source.clone(),
+        path_buf_representing_container_destination: source,
+        boolean_flag_indicating_readonly: readonly,
+        boolean_flag_indicating_try_only: try_only,
+        boolean_flag_indicating_host_directory_creation_allowed: false,
+    })
+}
+
+/// 判断其他挂载目的地是否会覆盖独立临时运行空间，
+/// 或者在其内部引入额外的宿主文件系统资源。
+fn determine_if_mount_destination_overlaps_ephemeral_runtime_directory(
+    path_slice_representing_container_mount_destination: &Path,
+) -> bool {
+    let path_slice_representing_ephemeral_runtime_directory =
+        Path::new(
+            ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX,
+        );
+
+    path_slice_representing_container_mount_destination
+        .starts_with(path_slice_representing_ephemeral_runtime_directory)
+        || path_slice_representing_ephemeral_runtime_directory
+            .starts_with(path_slice_representing_container_mount_destination)
+}
+
+/// 根据显式授权来源判断挂载规格是否违反临时运行空间的保留边界。
+/// 授权判断不依赖挂载规格在清单中的排列顺序。
+fn determine_if_mount_specification_conflicts_with_ephemeral_runtime_directory(
+    mount_specification_representing_candidate_mount: &MountSpecification,
+) -> bool {
+    mount_specification_representing_candidate_mount
+        .mount_specification_origin_representing_authorization_source
+        != MountSpecificationOrigin::PrimaryTargetEphemeralRelocation
+        && determine_if_mount_destination_overlaps_ephemeral_runtime_directory(
+            &mount_specification_representing_candidate_mount
+                .path_buf_representing_container_destination,
+        )
+}
+
+
+
+/// 判断挂载是否来源于用户显式文件系统访问授权。
+fn determine_if_mount_specification_origin_is_user_explicit(
+    mount_specification_origin_representing_authorization_source:
+        MountSpecificationOrigin,
+) -> bool {
+    matches!(
+        mount_specification_origin_representing_authorization_source,
+        MountSpecificationOrigin::UserExplicitReadWriteMount
+            | MountSpecificationOrigin::UserExplicitReadOnlyMount
+    )
+}
+
+/// 检查用户显式挂载之间是否存在互相矛盾的授权。
+/// 目的地相同时，不允许来源路径或读写权限存在歧义。
+/// 不在此处禁止具有不同目的地的父子嵌套挂载。
+fn validate_user_explicit_mount_authorization_consistency(
+    slice_of_mount_specifications: &[MountSpecification],
+) -> Result<(), String> {
+    for (
+        unsigned_integer_representing_current_mount_index,
+        mount_specification_representing_current_mount,
+    ) in slice_of_mount_specifications.iter().enumerate()
+    {
+        if !determine_if_mount_specification_origin_is_user_explicit(
+            mount_specification_representing_current_mount
+                .mount_specification_origin_representing_authorization_source,
+        ) {
+            continue;
+        }
+
+        for mount_specification_representing_previous_mount in
+            &slice_of_mount_specifications[
+                ..unsigned_integer_representing_current_mount_index
+            ]
+        {
+            if !determine_if_mount_specification_origin_is_user_explicit(
+                mount_specification_representing_previous_mount
+                    .mount_specification_origin_representing_authorization_source,
+            ) {
+                continue;
+            }
+
+            if mount_specification_representing_current_mount
+                .path_buf_representing_container_destination
+                != mount_specification_representing_previous_mount
+                    .path_buf_representing_container_destination
+            {
+                continue;
+            }
+
+            let boolean_flag_indicating_conflicting_host_sources =
+                mount_specification_representing_current_mount
+                    .path_buf_representing_host_source
+                    != mount_specification_representing_previous_mount
+                        .path_buf_representing_host_source;
+
+            let boolean_flag_indicating_conflicting_access_permissions =
+                mount_specification_representing_current_mount
+                    .boolean_flag_indicating_readonly
+                    != mount_specification_representing_previous_mount
+                        .boolean_flag_indicating_readonly;
+
+            if boolean_flag_indicating_conflicting_host_sources
+                || boolean_flag_indicating_conflicting_access_permissions
+            {
+                return Err(format!(
+                    "Conflicting explicit mount authorizations for destination {:?}. First: {:?}. Second: {:?}. Conflicting sources: {}. Conflicting access permissions: {}.",
+                    mount_specification_representing_current_mount
+                        .path_buf_representing_container_destination,
+                    mount_specification_representing_previous_mount,
+                    mount_specification_representing_current_mount,
+                    boolean_flag_indicating_conflicting_host_sources,
+                    boolean_flag_indicating_conflicting_access_permissions,
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// 验证临时运行空间的唯一主目标挂载授权。
+/// 授权标签不能替代挂载规格本身的一致性检查。
+fn validate_ephemeral_primary_target_mount_authorization(
+    slice_of_mount_specifications: &[MountSpecification],
+    mount_specification_representing_expected_primary_target_mount:
+        &MountSpecification,
+) -> Result<(), &'static str> {
+    let mut iterator_of_ephemeral_primary_target_mounts =
+        slice_of_mount_specifications.iter().filter(|mount_specification| {
+            mount_specification
+                .mount_specification_origin_representing_authorization_source
+                == MountSpecificationOrigin::PrimaryTargetEphemeralRelocation
+        });
+
+    let Some(mount_specification_representing_actual_primary_target_mount) =
+        iterator_of_ephemeral_primary_target_mounts.next()
+    else {
+        return Err("Missing ephemeral primary target mount");
+    };
+
+    if iterator_of_ephemeral_primary_target_mounts.next().is_some() {
+        return Err("Multiple ephemeral primary target mounts");
+    }
+
+    if mount_specification_representing_actual_primary_target_mount
+        != mount_specification_representing_expected_primary_target_mount
+    {
+        return Err("Ephemeral primary target mount differs from execution plan");
+    }
+
+    if !mount_specification_representing_actual_primary_target_mount
+        .boolean_flag_indicating_readonly
+        || mount_specification_representing_actual_primary_target_mount
+            .boolean_flag_indicating_try_only
+        || mount_specification_representing_actual_primary_target_mount
+            .boolean_flag_indicating_host_directory_creation_allowed
+    {
+        return Err("Invalid ephemeral primary target mount access policy");
+    }
+
+    let path_slice_representing_ephemeral_runtime_directory =
+        Path::new(
+            ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX,
+        );
+
+    if mount_specification_representing_actual_primary_target_mount
+        .path_buf_representing_container_destination
+        .parent()
+        != Some(path_slice_representing_ephemeral_runtime_directory)
+    {
+        return Err("Invalid ephemeral primary target mount destination");
+    }
+
+    Ok(())
+}
+
+/// 独立结算已发现次级物理资源的自动挂载授权。
+/// 次级资源的访问授权不依赖主目标执行类型。
+fn collect_automatic_mount_specifications_for_secondary_resources(
+    slice_of_discovered_secondary_resources:
+        &[DiscoveredSecondaryResource],
+    unsigned_integer_representing_penetrate_depth: usize,
+    path_slice_representing_canonicalized_host_home: &Path,
+    path_slice_representing_canonicalized_sandbox_home: &Path,
+) -> Vec<MountSpecification> {
+    slice_of_discovered_secondary_resources
+        .iter()
+        .filter_map(|discovered_secondary_resource| {
+            resolve_automatic_resource_mount(
+                &discovered_secondary_resource
+                    .path_buf_representing_canonicalized_host_resource_file,
+                unsigned_integer_representing_penetrate_depth,
+                path_slice_representing_canonicalized_host_home,
+                path_slice_representing_canonicalized_sandbox_home,
+                true,
+                MountSpecificationOrigin::SecondaryResourceAutomaticPenetration,
+            )
+        })
+        .collect()
+}
+
+
+/// 判断两个容器挂载目的地是否相同，或者存在父子覆盖关系。
+/// 使用路径成分比较，不使用字符串前缀比较。
+fn determine_if_container_mount_destinations_overlap(
+    path_slice_representing_first_container_mount_destination: &Path,
+    path_slice_representing_second_container_mount_destination: &Path,
+) -> bool {
+    path_slice_representing_first_container_mount_destination
+        .starts_with(path_slice_representing_second_container_mount_destination)
+        || path_slice_representing_second_container_mount_destination
+            .starts_with(path_slice_representing_first_container_mount_destination)
+}
+
+/// 保守消除完全相同的重复挂载规格。
+/// 若中间存在可能覆盖该目的地的其他挂载，则保留重复规格，
+/// 避免去重操作改变最终挂载顺序所表达的语义。
+fn deduplicate_identical_mount_specifications_without_changing_overlay_order(
+    vector_of_original_mount_specifications: Vec<MountSpecification>,
+) -> Vec<MountSpecification> {
+    let mut vector_of_deduplicated_mount_specifications:
+        Vec<MountSpecification> = Vec::with_capacity(
+            vector_of_original_mount_specifications.len(),
+        );
+
+    for mount_specification_representing_candidate_mount in
+        vector_of_original_mount_specifications
+    {
+        let boolean_flag_indicating_redundant_identical_mount =
+            vector_of_deduplicated_mount_specifications
+                .iter()
+                .rev()
+                .find(|previous_mount_specification| {
+                    determine_if_container_mount_destinations_overlap(
+                        &previous_mount_specification
+                            .path_buf_representing_container_destination,
+                        &mount_specification_representing_candidate_mount
+                            .path_buf_representing_container_destination,
+                    )
+                })
+                .is_some_and(|previous_mount_specification| {
+                    previous_mount_specification
+                        == &mount_specification_representing_candidate_mount
+                });
+
+        if !boolean_flag_indicating_redundant_identical_mount {
+            vector_of_deduplicated_mount_specifications.push(
+                mount_specification_representing_candidate_mount,
+            );
+        }
+    }
+
+    vector_of_deduplicated_mount_specifications
+}
+
+
+/// 判断第一个容器挂载目的地是否为第二个目的地的严格祖先。
+/// 相同路径不构成父子依赖关系。
+fn determine_if_container_mount_destination_is_strict_ancestor(
+    path_slice_representing_candidate_ancestor_destination: &Path,
+    path_slice_representing_candidate_descendant_destination: &Path,
+) -> bool {
+    path_slice_representing_candidate_ancestor_destination
+        != path_slice_representing_candidate_descendant_destination
+        && path_slice_representing_candidate_descendant_destination
+            .starts_with(
+                path_slice_representing_candidate_ancestor_destination,
+            )
+}
+
+/// 仅调整用户显式挂载之间的父子依赖顺序。
+/// 非显式挂载保持原始位置及相对顺序。
+fn reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+    vector_of_mount_specifications: &mut [MountSpecification],
+) {
+    let vector_of_indices_representing_user_explicit_mount_positions:
+        Vec<usize> = vector_of_mount_specifications
+            .iter()
+            .enumerate()
+            .filter_map(|(index, mount_specification)| {
+                determine_if_mount_specification_origin_is_user_explicit(
+                    mount_specification
+                        .mount_specification_origin_representing_authorization_source,
+                ).then_some(index)
+            })
+            .collect();
+
+    let mut vector_of_pending_user_explicit_mount_specifications:
+        Vec<MountSpecification> =
+            vector_of_indices_representing_user_explicit_mount_positions
+                .iter()
+                .map(|index| {
+                    vector_of_mount_specifications[*index].clone()
+                })
+                .collect();
+
+    for unsigned_integer_representing_destination_index in
+        vector_of_indices_representing_user_explicit_mount_positions
+    {
+        let unsigned_integer_representing_next_eligible_mount_index =
+            vector_of_pending_user_explicit_mount_specifications
+                .iter()
+                .position(|candidate_mount_specification| {
+                    !vector_of_pending_user_explicit_mount_specifications
+                        .iter()
+                        .any(|other_mount_specification| {
+                            determine_if_container_mount_destination_is_strict_ancestor(
+                                &other_mount_specification
+                                    .path_buf_representing_container_destination,
+                                &candidate_mount_specification
+                                    .path_buf_representing_container_destination,
+                            )
+                        })
+                })
+                .expect(
+                    "Strict ancestor mount dependencies cannot form a cycle",
+                );
+
+        vector_of_mount_specifications[
+            unsigned_integer_representing_destination_index
+        ] = vector_of_pending_user_explicit_mount_specifications.remove(
+            unsigned_integer_representing_next_eligible_mount_index,
+        );
+    }
+}
+
+
+/// 用户显式挂载优先于可选的宿主运行环境自动集成。
+/// 自动集成不得覆盖或侵入用户已经明确授权的挂载范围。
+fn suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+    vector_of_mount_specifications: Vec<MountSpecification>,
+) -> Vec<MountSpecification> {
+    let vector_of_user_explicit_mount_destinations: Vec<PathBuf> =
+        vector_of_mount_specifications
+            .iter()
+            .filter(|mount_specification| {
+                determine_if_mount_specification_origin_is_user_explicit(
+                    mount_specification
+                        .mount_specification_origin_representing_authorization_source,
+                )
+            })
+            .map(|mount_specification| {
+                mount_specification
+                    .path_buf_representing_container_destination
+                    .clone()
+            })
+            .collect();
+
+    vector_of_mount_specifications
+        .into_iter()
+        .filter(|mount_specification| {
+            if mount_specification
+                .mount_specification_origin_representing_authorization_source
+                != MountSpecificationOrigin::HostRuntimeIntegration
+                || !mount_specification.boolean_flag_indicating_try_only
+            {
+                return true;
+            }
+
+            let option_representing_overlapping_user_explicit_destination =
+                vector_of_user_explicit_mount_destinations
+                    .iter()
+                    .find(|user_explicit_destination| {
+                        determine_if_container_mount_destinations_overlap(
+                            user_explicit_destination,
+                            &mount_specification
+                                .path_buf_representing_container_destination,
+                        )
+                    });
+
+            if let Some(user_explicit_destination) =
+                option_representing_overlapping_user_explicit_destination
+            {
+                eprintln!(
+                    "[bwrap-winer] NOTICE: Skipping optional host runtime integration at {:?} because it overlaps user explicit mount destination {:?}.",
+                    mount_specification
+                        .path_buf_representing_container_destination,
+                    user_explicit_destination,
+                );
+
+                return false;
+            }
+
+            true
+        })
+        .collect()
+}
+
 pub fn collect_mount_specifications(
     sandbox_context_representing_runtime_environment: &SandboxContext,
     target_specification_representing_validated_execution: &TargetSpecification,
+    primary_target_execution_plan_representing_resolved_sandbox_paths: &PrimaryTargetExecutionPlan,
     resolved_wine_engine: &ResolvedWineEngine,
 ) -> Vec<MountSpecification> {
     let mut vector_of_mount_specifications: Vec<MountSpecification> = Vec::new();
     let pyramid = &sandbox_context_representing_runtime_environment.configuration_pyramid_representing_all_layers;
 
-    let string_representing_penetrate_depth_value = pyramid.resolve_configuration_value("WINER_PENETRATE", "1");
-    let unsigned_integer_representing_penetrate_depth = string_representing_penetrate_depth_value.parse::<usize>().unwrap_or(1);
+    let unsigned_integer_representing_penetrate_depth =
+        pyramid.resolve_automatic_filesystem_penetration_depth();
 
     let path_buf_representing_canonicalized_sandbox_home = fs_absolute_path_secure(&sandbox_context_representing_runtime_environment.path_buf_representing_sandbox_home_directory);
 
-    // 🌟 基于强类型意图结算的精准挂载分发 🌟
-    // 只有真正的宿主物理 Windows 程序，才被允许触发路径穿透计算
-    if let TargetCategory::PhysicalWindowsExecutable { path_buf_representing_host_absolute_path } = &target_specification_representing_validated_execution.target_category_enum_representing_execution_type {
-        
-        let path_buf_representing_canonicalized_executable = fs_absolute_path_secure(path_buf_representing_host_absolute_path);
-        let boolean_flag_indicating_executable_is_in_sandbox = path_buf_representing_canonicalized_executable.starts_with(&path_buf_representing_canonicalized_sandbox_home);
+    // 主目标与次级资源共享同一自动挂载授权策略。
+    let host_home = fs_absolute_path_secure(
+        &sandbox_context_representing_runtime_environment
+            .path_buf_representing_host_home_directory,
+    );
+    let sandbox_home = &path_buf_representing_canonicalized_sandbox_home;
+    let penetrate_depth = unsigned_integer_representing_penetrate_depth;
 
-        // 主目标穿透挂载 (Primary Target Penetration)
-        if !boolean_flag_indicating_executable_is_in_sandbox {
-            let mut path_buf_representing_current_penetrated_directory = path_buf_representing_host_absolute_path.clone();
-            
-            if unsigned_integer_representing_penetrate_depth == 0 {
-                vector_of_mount_specifications.push(MountSpecification {
-                    path_buf_representing_host_source: path_buf_representing_host_absolute_path.clone(),
-                    path_buf_representing_container_destination: path_buf_representing_host_absolute_path.clone(),
-                    boolean_flag_indicating_readonly: true,
-                    boolean_flag_indicating_try_only: false,
-                    boolean_flag_indicating_host_directory_creation_allowed: false,
-                });
-            } else {
-                for _ in 0..unsigned_integer_representing_penetrate_depth {
-                    if let Some(path_slice_representing_parent_directory) = path_buf_representing_current_penetrated_directory.parent() {
-                        let path_buf_representing_parent = path_slice_representing_parent_directory.to_path_buf();
-                        
-                        // 🚨 门禁检查：绝不允许退栈到被禁止的大目录
-                        if determine_if_path_is_prohibited_shared_system_directory(&path_buf_representing_parent, &sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory) {
-                            eprintln!("[bwrap-winer] SECURITY SHIELD: Penetration path reached a prohibited shared directory (e.g. HOME or ROOT).");
-                            eprintln!("[bwrap-winer] Stopping penetration at: {:?}", path_buf_representing_current_penetrated_directory);
-                            break;
-                        }
-                        
-                        path_buf_representing_current_penetrated_directory = path_buf_representing_parent;
-                    } else {
-                        break;
-                    }
-                }
-                
-                // 🚨 二次结算防线：防止用户直接在 HOME 运行安装包，导致计算后的目录仍然是大目录
-                if determine_if_path_is_prohibited_shared_system_directory(&path_buf_representing_current_penetrated_directory, &sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory) {
-                    eprintln!("[bwrap-winer] CRITICAL WARNING: Target resides directly in a prohibited directory. Downgrading to file-only read-only mount.");
-                    vector_of_mount_specifications.push(MountSpecification {
-                        path_buf_representing_host_source: path_buf_representing_host_absolute_path.clone(),
-                        path_buf_representing_container_destination: path_buf_representing_host_absolute_path.clone(),
-                        boolean_flag_indicating_readonly: true,
-                        boolean_flag_indicating_try_only: true,
-                        boolean_flag_indicating_host_directory_creation_allowed: false,
-                    });
-                } else {
-                    vector_of_mount_specifications.push(MountSpecification {
-                        path_buf_representing_host_source: path_buf_representing_current_penetrated_directory.clone(),
-                        path_buf_representing_container_destination: path_buf_representing_current_penetrated_directory.clone(),
-                        boolean_flag_indicating_readonly: false,
-                        boolean_flag_indicating_try_only: false,
-                        boolean_flag_indicating_host_directory_creation_allowed: false,
-                    });
-                }
-            }
-        }
-
-        // 🌟 副目标二次穿透挂载追加 (Secondary Penetration Mounts) 🌟
-        // 应对 Mod / 补丁注入器链条带来的多个跨目录物理文件依赖
-        for path_buf_representing_secondary_directory in &target_specification_representing_validated_execution.vector_of_path_bufs_representing_secondary_penetration_mount_sources {
-            if determine_if_path_is_prohibited_shared_system_directory(path_buf_representing_secondary_directory, &sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory) {
-                eprintln!("[bwrap-winer] SECURITY SHIELD: Refusing to auto-mount secondary dependency path {:?} as it is a prohibited directory.", path_buf_representing_secondary_directory);
-            } else if !path_buf_representing_secondary_directory.starts_with(&path_buf_representing_canonicalized_sandbox_home) {
-                vector_of_mount_specifications.push(MountSpecification {
-                    path_buf_representing_host_source: path_buf_representing_secondary_directory.clone(),
-                    path_buf_representing_container_destination: path_buf_representing_secondary_directory.clone(),
-                    boolean_flag_indicating_readonly: false,
-                    boolean_flag_indicating_try_only: true,
-                    boolean_flag_indicating_host_directory_creation_allowed: false,
-                });
-            }
-        }
+    // 主目标挂载授权已经在执行规划阶段完成，不再重复推导。
+    if let Some(mount_specification_representing_authorized_primary_target_mount) =
+        &primary_target_execution_plan_representing_resolved_sandbox_paths
+            .option_representing_automatic_mount_specification_for_primary_target
+    {
+        vector_of_mount_specifications.push(
+            mount_specification_representing_authorized_primary_target_mount.clone(),
+        );
     }
+
+    // 次级资源独立结算挂载授权，不再依赖主目标执行类型。
+    vector_of_mount_specifications.extend(
+        collect_automatic_mount_specifications_for_secondary_resources(
+            &target_specification_representing_validated_execution
+                .vector_of_discovered_secondary_resources,
+            penetrate_depth,
+            &host_home,
+            sandbox_home,
+        ),
+    );
 
     // ==========================================
     // 环境挂载：WINEPREFIX 与 Wine Runner 目录
@@ -145,6 +556,8 @@ pub fn collect_mount_specifications(
             let _ = std::fs::create_dir_all(&path_buf_representing_custom_wine_prefix);
         } else {
             vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::ExplicitWinePrefixAccess,
                 path_buf_representing_host_source: path_buf_representing_custom_wine_prefix.clone(),
                 path_buf_representing_container_destination: path_buf_representing_custom_wine_prefix,
                 boolean_flag_indicating_readonly: false,
@@ -171,6 +584,8 @@ pub fn collect_mount_specifications(
 
     if let Some(source) = engine_mount_source {
         vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::WineEngineAutomaticAccess,
             path_buf_representing_host_source: source.clone(),
             path_buf_representing_container_destination: source.clone(),
             boolean_flag_indicating_readonly: true,
@@ -208,8 +623,13 @@ pub fn collect_mount_specifications(
             };
 
             vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::UserExplicitReadWriteMount,
                 path_buf_representing_host_source: fs_absolute_path_secure(Path::new(&string_representing_raw_host_path)),
-                path_buf_representing_container_destination: fs_absolute_path_secure(Path::new(&string_representing_raw_container_path)),
+                path_buf_representing_container_destination:
+                    resolve_explicit_container_mount_destination_or_terminate(
+                        Path::new(&string_representing_raw_container_path),
+                    ),
                 boolean_flag_indicating_readonly: false,
                 boolean_flag_indicating_try_only: false,
                 boolean_flag_indicating_host_directory_creation_allowed: false,
@@ -242,8 +662,13 @@ pub fn collect_mount_specifications(
             };
 
             vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::UserExplicitReadOnlyMount,
                 path_buf_representing_host_source: fs_absolute_path_secure(Path::new(&string_representing_raw_host_path)),
-                path_buf_representing_container_destination: fs_absolute_path_secure(Path::new(&string_representing_raw_container_path)),
+                path_buf_representing_container_destination:
+                    resolve_explicit_container_mount_destination_or_terminate(
+                        Path::new(&string_representing_raw_container_path),
+                    ),
                 boolean_flag_indicating_readonly: true,
                 boolean_flag_indicating_try_only: false,
                 boolean_flag_indicating_host_directory_creation_allowed: false,
@@ -259,6 +684,8 @@ pub fn collect_mount_specifications(
         if let Ok(string_representing_xdg_runtime_directory_value) = std::env::var("XDG_RUNTIME_DIR") {
             let path_buf_representing_wayland_socket = PathBuf::from(&string_representing_xdg_runtime_directory_value).join(&string_representing_wayland_display_value);
             vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
                 path_buf_representing_host_source: path_buf_representing_wayland_socket.clone(),
                 path_buf_representing_container_destination: path_buf_representing_wayland_socket,
                 boolean_flag_indicating_readonly: false,
@@ -269,6 +696,8 @@ pub fn collect_mount_specifications(
     }
 
     vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
         path_buf_representing_host_source: PathBuf::from("/tmp/.X11-unix"),
         path_buf_representing_container_destination: PathBuf::from("/tmp/.X11-unix"),
         boolean_flag_indicating_readonly: false,
@@ -282,6 +711,8 @@ pub fn collect_mount_specifications(
         for string_slice_representing_socket_name in array_of_strings_representing_audio_and_dbus_sockets {
             let path_buf_representing_socket = path_buf_representing_xdg_runtime_directory.join(string_slice_representing_socket_name);
             vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
                 path_buf_representing_host_source: path_buf_representing_socket.clone(),
                 path_buf_representing_container_destination: path_buf_representing_socket,
                 boolean_flag_indicating_readonly: false,
@@ -296,6 +727,8 @@ pub fn collect_mount_specifications(
     ];
     for string_slice_representing_path in array_of_strings_representing_vulkan_and_fonts_paths {
         vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
             path_buf_representing_host_source: PathBuf::from(string_slice_representing_path),
             path_buf_representing_container_destination: PathBuf::from(string_slice_representing_path),
             boolean_flag_indicating_readonly: true,
@@ -306,6 +739,8 @@ pub fn collect_mount_specifications(
 
     let path_buf_representing_user_fonts_directory = sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory.join(".local/share/fonts");
     vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
         path_buf_representing_host_source: path_buf_representing_user_fonts_directory.clone(),
         path_buf_representing_container_destination: path_buf_representing_user_fonts_directory,
         boolean_flag_indicating_readonly: true,
@@ -318,6 +753,8 @@ pub fn collect_mount_specifications(
     ];
     for string_slice_representing_dns_path in array_of_strings_representing_dns_and_resolved_paths {
         vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
             path_buf_representing_host_source: PathBuf::from(string_slice_representing_dns_path),
             path_buf_representing_container_destination: PathBuf::from(string_slice_representing_dns_path),
             boolean_flag_indicating_readonly: true,
@@ -331,6 +768,8 @@ pub fn collect_mount_specifications(
     ];
     for string_slice_representing_hw_path in array_of_strings_representing_hardware_db_paths {
         vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
             path_buf_representing_host_source: PathBuf::from(string_slice_representing_hw_path),
             path_buf_representing_container_destination: PathBuf::from(string_slice_representing_hw_path),
             boolean_flag_indicating_readonly: true,
@@ -343,6 +782,8 @@ pub fn collect_mount_specifications(
         // 精细隔离模式下：自动收集显卡加速硬件节点
         if Path::new("/dev/dri").exists() {
             vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
                 path_buf_representing_host_source: PathBuf::from("/dev/dri"),
                 path_buf_representing_container_destination: PathBuf::from("/dev/dri"),
                 boolean_flag_indicating_readonly: false,
@@ -356,6 +797,8 @@ pub fn collect_mount_specifications(
             let path_buf_representing_nvidia_node = PathBuf::from(format!("/dev/nvidia{}", unsigned_integer_index_representing_nvidia_device_node));
             if path_buf_representing_nvidia_node.exists() {
                 vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
                     path_buf_representing_host_source: path_buf_representing_nvidia_node.clone(),
                     path_buf_representing_container_destination: path_buf_representing_nvidia_node,
                     boolean_flag_indicating_readonly: false,
@@ -372,6 +815,8 @@ pub fn collect_mount_specifications(
             let path_buf_representing_nvidia_control_path = PathBuf::from(string_slice_representing_nvidia_control_path);
             if path_buf_representing_nvidia_control_path.exists() {
                 vector_of_mount_specifications.push(MountSpecification {
+                mount_specification_origin_representing_authorization_source:
+                    MountSpecificationOrigin::HostRuntimeIntegration,
                     path_buf_representing_host_source: path_buf_representing_nvidia_control_path.clone(),
                     path_buf_representing_container_destination: path_buf_representing_nvidia_control_path,
                     boolean_flag_indicating_readonly: false,
@@ -382,7 +827,105 @@ pub fn collect_mount_specifications(
         }
     }
 
-    vector_of_mount_specifications
+
+    // 所有挂载目的地必须先完成容器命名空间路径规范化，
+    // 再进入保留目录边界检查及后续挂载验证阶段。
+    for mount_specification in &mut vector_of_mount_specifications {
+        mount_specification.path_buf_representing_container_destination =
+            normalize_absolute_container_mount_destination(
+                &mount_specification
+                    .path_buf_representing_container_destination,
+            )
+            .unwrap_or_else(|error| {
+                eprintln!(
+                    "[bwrap-winer] SECURITY BLOCK: Invalid mount destination {:?}. Authorization source: {:?}. Error: {}",
+                    mount_specification
+                        .path_buf_representing_container_destination,
+                    mount_specification
+                        .mount_specification_origin_representing_authorization_source,
+                    error,
+                );
+                std::process::exit(1);
+            });
+    }
+
+    // 根据主目标挂载的显式授权来源判断临时运行空间是否启用。
+    let boolean_flag_indicating_ephemeral_runtime_directory_enabled =
+        primary_target_execution_plan_representing_resolved_sandbox_paths
+            .option_representing_automatic_mount_specification_for_primary_target
+            .as_ref()
+            .is_some_and(|mount_specification| {
+                mount_specification
+                    .mount_specification_origin_representing_authorization_source
+                    == MountSpecificationOrigin::PrimaryTargetEphemeralRelocation
+            });
+
+    if boolean_flag_indicating_ephemeral_runtime_directory_enabled {
+        let mount_specification_representing_expected_primary_target_mount =
+            primary_target_execution_plan_representing_resolved_sandbox_paths
+                .option_representing_automatic_mount_specification_for_primary_target
+                .as_ref()
+                .expect("Ephemeral runtime requires a primary target mount");
+
+        if let Err(error) =
+            validate_ephemeral_primary_target_mount_authorization(
+                &vector_of_mount_specifications,
+                mount_specification_representing_expected_primary_target_mount,
+            )
+        {
+            eprintln!(
+                "[bwrap-winer] SECURITY BLOCK: Invalid ephemeral runtime mount authorization: {}",
+                error,
+            );
+            std::process::exit(1);
+        }
+
+        for mount_specification in &vector_of_mount_specifications {
+            if determine_if_mount_specification_conflicts_with_ephemeral_runtime_directory(
+                mount_specification,
+            ) {
+                eprintln!(
+                    "[bwrap-winer] SECURITY BLOCK: Mount destination {:?} overlaps the reserved ephemeral runtime directory {:?}. Authorization source: {:?}.",
+                    mount_specification.path_buf_representing_container_destination,
+                    ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX,
+                    mount_specification.mount_specification_origin_representing_authorization_source,
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
+
+    // 用户显式挂载不得对同一目的地表达互相矛盾的授权。
+    if let Err(error) =
+        validate_user_explicit_mount_authorization_consistency(
+            &vector_of_mount_specifications,
+        )
+    {
+        eprintln!(
+            "[bwrap-winer] SECURITY BLOCK: {}",
+            error,
+        );
+        std::process::exit(1);
+    }
+
+
+    // 用户显式父子挂载按照祖先优先的依赖顺序执行。
+    reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+        &mut vector_of_mount_specifications,
+    );
+
+
+    // 可选宿主运行环境集成不得改变用户显式挂载授权。
+    vector_of_mount_specifications =
+        suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+            vector_of_mount_specifications,
+        );
+
+    // 在所有授权边界检查完成后，消除不影响覆盖顺序的重复挂载。
+    deduplicate_identical_mount_specifications_without_changing_overlay_order(
+        vector_of_mount_specifications,
+    )
 }
 
 // ==========================================
@@ -397,35 +940,92 @@ pub fn resolve_and_heal_mounts(
     let mut vector_of_verified_mount_specifications: Vec<MountSpecification> = Vec::new();
 
     for mount_spec in vector_of_mount_specifications {
-        if mount_spec.path_buf_representing_host_source.exists() {
-            ensure_mount_point_exists_in_sandbox_home(
+        let result_representing_host_source_metadata =
+            std::fs::metadata(
                 &mount_spec.path_buf_representing_host_source,
-                &sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory,
-                &sandbox_context_representing_runtime_environment.path_buf_representing_sandbox_home_directory,
             );
-            for string_representing_parent_dir in get_unique_non_system_parent_paths(&mount_spec.path_buf_representing_container_destination) {
-                hash_set_representing_all_needed_container_directories.insert(string_representing_parent_dir);
-            }
-            vector_of_verified_mount_specifications.push(mount_spec);
-        } else if !mount_spec.boolean_flag_indicating_try_only {
-            if mount_spec.boolean_flag_indicating_host_directory_creation_allowed {
-                let _ = std::fs::create_dir_all(&mount_spec.path_buf_representing_host_source);
-                if mount_spec.path_buf_representing_host_source.exists() {
-                    ensure_mount_point_exists_in_sandbox_home(
-                        &mount_spec.path_buf_representing_host_source,
-                        &sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory,
-                        &sandbox_context_representing_runtime_environment.path_buf_representing_sandbox_home_directory,
-                    );
-                    for string_representing_parent_dir in get_unique_non_system_parent_paths(&mount_spec.path_buf_representing_container_destination) {
-                        hash_set_representing_all_needed_container_directories.insert(string_representing_parent_dir);
+
+        let metadata_representing_host_mount_source =
+            match result_representing_host_source_metadata {
+                Ok(metadata) => metadata,
+
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && mount_spec.boolean_flag_indicating_host_directory_creation_allowed =>
+                {
+                    let result_representing_created_source_metadata =
+                        std::fs::create_dir_all(
+                            &mount_spec.path_buf_representing_host_source,
+                        )
+                        .and_then(|_| {
+                            std::fs::metadata(
+                                &mount_spec.path_buf_representing_host_source,
+                            )
+                        });
+
+                    match result_representing_created_source_metadata {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            eprintln!(
+                                "[bwrap-winer] CRITICAL ERROR: Failed to create required mount source {:?}: {}",
+                                mount_spec.path_buf_representing_host_source,
+                                error,
+                            );
+                            std::process::exit(1);
+                        }
                     }
-                    vector_of_verified_mount_specifications.push(mount_spec);
                 }
-            } else {
-                eprintln!("[bwrap-winer] CRITICAL ERROR: Required host mount source does not exist and auto-creation is strictly disabled to prevent pollution: {:?}", mount_spec.path_buf_representing_host_source);
-                std::process::exit(1);
+
+                Err(error) => {
+                    if mount_spec.boolean_flag_indicating_try_only {
+                        continue;
+                    }
+
+                    eprintln!(
+                        "[bwrap-winer] CRITICAL ERROR: Required mount source unavailable {:?}: {}",
+                        mount_spec.path_buf_representing_host_source,
+                        error,
+                    );
+                    std::process::exit(1);
+                }
+            };
+
+        if let Err(error) = ensure_mount_point_exists_in_sandbox_home(
+            &mount_spec.path_buf_representing_host_source,
+            &mount_spec.path_buf_representing_container_destination,
+            &sandbox_context_representing_runtime_environment
+                .path_buf_representing_host_home_directory,
+            &sandbox_context_representing_runtime_environment
+                .path_buf_representing_sandbox_home_directory,
+        ) {
+            if mount_spec.boolean_flag_indicating_try_only {
+                eprintln!(
+                    "[bwrap-winer] WARNING: Skipping optional mount with invalid destination {:?}: {}",
+                    mount_spec.path_buf_representing_container_destination,
+                    error,
+                );
+                continue;
             }
+
+            eprintln!(
+                "[bwrap-winer] CRITICAL ERROR: Failed to prepare required mount destination {:?}: {}",
+                mount_spec.path_buf_representing_container_destination,
+                error,
+            );
+            std::process::exit(1);
         }
+
+        for string_representing_parent_dir in
+            get_unique_non_system_parent_paths(
+                &mount_spec.path_buf_representing_container_destination,
+                metadata_representing_host_mount_source.is_dir(),
+            )
+        {
+            hash_set_representing_all_needed_container_directories
+                .insert(string_representing_parent_dir);
+        }
+
+        vector_of_verified_mount_specifications.push(mount_spec);
     }
 
     let mut vector_of_strings_representing_sorted_directories: Vec<String> = hash_set_representing_all_needed_container_directories.into_iter().collect();
@@ -433,4 +1033,1636 @@ pub fn resolve_and_heal_mounts(
     vector_of_strings_representing_sorted_directories.sort_by_key(|string_representing_path| string_representing_path.len());
 
     (vector_of_strings_representing_sorted_directories, vector_of_verified_mount_specifications)
+}
+
+
+#[cfg(test)]
+mod automatic_resource_mount_tests {
+    use super::*;
+
+    const HOME: &str = "/home/test-user";
+    const SANDBOX: &str =
+        "/home/test-user/.local/share/bwrap-winer/sandboxes/test/sandbox_home";
+
+    fn resolve(file: &str, depth: usize) -> Option<MountSpecification> {
+        resolve_automatic_resource_mount(
+            Path::new(file),
+            depth,
+            Path::new(HOME),
+            Path::new(SANDBOX),
+            false,
+            MountSpecificationOrigin::PrimaryTargetAutomaticPenetration,
+        )
+    }
+
+    fn assert_mount(file: &str, depth: usize, expected: &str, readonly: bool) {
+        let mount = resolve(file, depth).unwrap();
+
+        assert_eq!(
+            mount.mount_specification_origin_representing_authorization_source,
+            MountSpecificationOrigin::PrimaryTargetAutomaticPenetration,
+        );
+
+
+        assert_eq!(
+            mount.path_buf_representing_host_source,
+            PathBuf::from(expected),
+        );
+
+        assert_eq!(
+            mount.path_buf_representing_container_destination,
+            PathBuf::from(expected),
+        );
+
+        assert_eq!(
+            mount.boolean_flag_indicating_readonly,
+            readonly,
+        );
+
+        assert!(!mount.boolean_flag_indicating_host_directory_creation_allowed);
+    }
+
+    #[test]
+    fn depth_zero_mounts_only_file_readonly() {
+        assert_mount(
+            "/mnt/games/example/game.exe",
+            0,
+            "/mnt/games/example/game.exe",
+            true,
+        );
+    }
+
+    #[test]
+    fn depth_one_mounts_parent_readwrite() {
+        assert_mount(
+            "/mnt/games/example/game.exe",
+            1,
+            "/mnt/games/example",
+            false,
+        );
+    }
+
+    #[test]
+    fn depth_two_mounts_grandparent_readwrite() {
+        assert_mount(
+            "/mnt/games/example/game.exe",
+            2,
+            "/mnt/games",
+            false,
+        );
+    }
+
+    #[test]
+    fn penetration_stops_before_shared_directory() {
+        assert_mount(
+            "/mnt/games/example/game.exe",
+            100,
+            "/mnt/games",
+            false,
+        );
+    }
+
+    #[test]
+    fn direct_home_file_remains_readonly() {
+        assert_mount(
+            "/home/test-user/setup.msi",
+            1,
+            "/home/test-user/setup.msi",
+            true,
+        );
+    }
+
+    #[test]
+    fn direct_shared_directory_file_remains_readonly() {
+        assert_mount(
+            "/mnt/setup.msi",
+            1,
+            "/mnt/setup.msi",
+            true,
+        );
+    }
+
+    #[test]
+    fn penetration_cannot_mount_home_ancestor() {
+        assert_mount(
+            "/home/other-user/game.exe",
+            100,
+            "/home/other-user",
+            false,
+        );
+    }
+
+    #[test]
+    fn penetration_cannot_mount_sandbox_ancestor() {
+        assert_mount(
+            "/home/test-user/.local/share/bwrap-winer/runners/example/game.exe",
+            100,
+            "/home/test-user/.local/share/bwrap-winer/runners",
+            false,
+        );
+    }
+
+    #[test]
+    fn sandbox_internal_file_requires_no_mount() {
+        let file = format!("{SANDBOX}/.wine/drive_c/game.exe");
+        assert!(resolve(&file, 100).is_none());
+    }
+
+    #[test]
+    fn relative_resource_requires_no_mount() {
+        assert!(resolve("./game.exe", 1).is_none());
+    }
+
+    #[test]
+    fn secondary_resource_preserves_optional_mount_semantics() {
+        let mount = resolve_automatic_resource_mount(
+            Path::new("/mnt/games/setup.msi"),
+            0,
+            Path::new(HOME),
+            Path::new(SANDBOX),
+            true,
+            MountSpecificationOrigin::SecondaryResourceAutomaticPenetration,
+        ).unwrap();
+
+        assert_eq!(
+            mount.mount_specification_origin_representing_authorization_source,
+            MountSpecificationOrigin::SecondaryResourceAutomaticPenetration,
+        );
+
+        assert!(mount.boolean_flag_indicating_try_only);
+        assert!(mount.boolean_flag_indicating_readonly);
+        assert!(!mount.boolean_flag_indicating_host_directory_creation_allowed);
+    }
+
+    #[test]
+    fn primary_resource_preserves_required_mount_semantics() {
+        let mount = resolve("/mnt/setup.msi", 1).unwrap();
+
+        assert!(!mount.boolean_flag_indicating_try_only);
+        assert!(mount.boolean_flag_indicating_readonly);
+    }
+}
+
+#[cfg(test)]
+mod ephemeral_runtime_mount_conflict_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_mount_destinations_covering_runtime_directory() {
+        for destination in [
+            "/",
+            "/tmp",
+            "/tmp/bwrap-winer",
+            "/tmp/bwrap-winer/runtime",
+        ] {
+            assert!(
+                determine_if_mount_destination_overlaps_ephemeral_runtime_directory(
+                    Path::new(destination),
+                ),
+                "Expected conflict: {}",
+                destination,
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_mount_destinations_inside_runtime_directory() {
+        for destination in [
+            "/tmp/bwrap-winer/runtime/setup.exe",
+            "/tmp/bwrap-winer/runtime/resources",
+            "/tmp/bwrap-winer/runtime/resources/data.bin",
+        ] {
+            assert!(
+                determine_if_mount_destination_overlaps_ephemeral_runtime_directory(
+                    Path::new(destination),
+                ),
+                "Expected conflict: {}",
+                destination,
+            );
+        }
+    }
+
+    #[test]
+    fn permits_unrelated_mount_destinations() {
+        for destination in [
+            "/tmp/.X11-unix",
+            "/tmp/bwrap-winer/runtime-other",
+            "/tmp/bwrap-winer/other",
+            "/mnt/games",
+            "/home/winer-test-user",
+            "/usr",
+        ] {
+            assert!(
+                !determine_if_mount_destination_overlaps_ephemeral_runtime_directory(
+                    Path::new(destination),
+                ),
+                "Unexpected conflict: {}",
+                destination,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod mount_specification_origin_authorization_tests {
+    use super::*;
+
+    fn build_test_mount_specification_with_explicit_origin(
+        mount_specification_origin_representing_authorization_source:
+            MountSpecificationOrigin,
+        string_slice_representing_container_mount_destination: &str,
+    ) -> MountSpecification {
+        MountSpecification {
+            mount_specification_origin_representing_authorization_source,
+
+            path_buf_representing_host_source:
+                PathBuf::from("/mnt/winer-test/setup.exe"),
+
+            path_buf_representing_container_destination:
+                PathBuf::from(
+                    string_slice_representing_container_mount_destination,
+                ),
+
+            boolean_flag_indicating_readonly: true,
+            boolean_flag_indicating_try_only: false,
+            boolean_flag_indicating_host_directory_creation_allowed: false,
+        }
+    }
+
+    #[test]
+    fn primary_target_ephemeral_relocation_is_exempt_from_conflict_check() {
+        let mount = build_test_mount_specification_with_explicit_origin(
+            MountSpecificationOrigin::PrimaryTargetEphemeralRelocation,
+            "/tmp/bwrap-winer/runtime/setup.exe",
+        );
+
+        assert!(
+            !determine_if_mount_specification_conflicts_with_ephemeral_runtime_directory(
+                &mount,
+            )
+        );
+    }
+
+    #[test]
+    fn identical_user_mount_cannot_inherit_internal_authorization() {
+        let authorized_mount =
+            build_test_mount_specification_with_explicit_origin(
+                MountSpecificationOrigin::PrimaryTargetEphemeralRelocation,
+                "/tmp/bwrap-winer/runtime/setup.exe",
+            );
+
+        let mut unauthorized_mount = authorized_mount.clone();
+
+        unauthorized_mount
+            .mount_specification_origin_representing_authorization_source =
+                MountSpecificationOrigin::UserExplicitReadOnlyMount;
+
+        assert!(
+            !determine_if_mount_specification_conflicts_with_ephemeral_runtime_directory(
+                &authorized_mount,
+            )
+        );
+
+        assert!(
+            determine_if_mount_specification_conflicts_with_ephemeral_runtime_directory(
+                &unauthorized_mount,
+            )
+        );
+    }
+
+    #[test]
+    fn all_other_mount_origins_are_subject_to_reserved_directory_check() {
+        for origin in [
+            MountSpecificationOrigin::PrimaryTargetAutomaticPenetration,
+            MountSpecificationOrigin::SecondaryResourceAutomaticPenetration,
+            MountSpecificationOrigin::WineEngineAutomaticAccess,
+            MountSpecificationOrigin::ExplicitWinePrefixAccess,
+            MountSpecificationOrigin::UserExplicitReadWriteMount,
+            MountSpecificationOrigin::UserExplicitReadOnlyMount,
+            MountSpecificationOrigin::HostRuntimeIntegration,
+        ] {
+            for destination in [
+                "/tmp",
+                "/tmp/bwrap-winer",
+                "/tmp/bwrap-winer/runtime",
+                "/tmp/bwrap-winer/runtime/setup.exe",
+            ] {
+                let mount =
+                    build_test_mount_specification_with_explicit_origin(
+                        origin,
+                        destination,
+                    );
+
+                assert!(
+                    determine_if_mount_specification_conflicts_with_ephemeral_runtime_directory(
+                        &mount,
+                    ),
+                    "Unexpected exemption: {:?}, {}",
+                    origin,
+                    destination,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_mount_destinations_remain_permitted() {
+        let mount = build_test_mount_specification_with_explicit_origin(
+            MountSpecificationOrigin::UserExplicitReadOnlyMount,
+            "/mnt/games/setup.exe",
+        );
+
+        assert!(
+            !determine_if_mount_specification_conflicts_with_ephemeral_runtime_directory(
+                &mount,
+            )
+        );
+    }
+
+    #[test]
+    fn mount_authorization_is_independent_of_collection_order() {
+        let authorized_mount =
+            build_test_mount_specification_with_explicit_origin(
+                MountSpecificationOrigin::PrimaryTargetEphemeralRelocation,
+                "/tmp/bwrap-winer/runtime/setup.exe",
+            );
+
+        let unauthorized_mount =
+            build_test_mount_specification_with_explicit_origin(
+                MountSpecificationOrigin::UserExplicitReadOnlyMount,
+                "/tmp/bwrap-winer/runtime/setup.exe",
+            );
+
+        for mounts in [
+            vec![authorized_mount.clone(), unauthorized_mount.clone()],
+            vec![unauthorized_mount.clone(), authorized_mount.clone()],
+        ] {
+            let conflicts: Vec<_> = mounts
+                .iter()
+                .filter(|mount| {
+                    determine_if_mount_specification_conflicts_with_ephemeral_runtime_directory(
+                        mount,
+                    )
+                })
+                .collect();
+
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0], &unauthorized_mount);
+        }
+    }
+}
+
+#[cfg(test)]
+mod independent_secondary_resource_mount_authorization_tests {
+    use super::*;
+    use crate::core_data_structures::SecondaryResourceArgumentOrigin;
+
+    const HOST_HOME: &str = "/home/winer-test-user";
+
+    const SANDBOX_HOME: &str =
+        "/home/winer-test-user/.local/share/bwrap-winer/sandboxes/example/sandbox_home";
+
+    fn build_discovered_secondary_resource_for_mount_authorization(
+        string_slice_representing_host_resource_path: &str,
+        secondary_resource_argument_origin_representing_argument_collection:
+            SecondaryResourceArgumentOrigin,
+        unsigned_integer_representing_argument_index_within_collection: usize,
+    ) -> DiscoveredSecondaryResource {
+        DiscoveredSecondaryResource {
+            secondary_resource_argument_origin_representing_argument_collection,
+            unsigned_integer_representing_argument_index_within_collection,
+
+            string_representing_original_resource_argument:
+                String::from(string_slice_representing_host_resource_path),
+
+            path_buf_representing_canonicalized_host_resource_file:
+                PathBuf::from(string_slice_representing_host_resource_path),
+        }
+    }
+
+    fn collect_test_secondary_resource_mounts(
+        resources: &[DiscoveredSecondaryResource],
+        depth: usize,
+    ) -> Vec<MountSpecification> {
+        collect_automatic_mount_specifications_for_secondary_resources(
+            resources,
+            depth,
+            Path::new(HOST_HOME),
+            Path::new(SANDBOX_HOME),
+        )
+    }
+
+    #[test]
+    fn zero_penetration_authorizes_external_secondary_file_readonly() {
+        let resource =
+            build_discovered_secondary_resource_for_mount_authorization(
+                "/mnt/downloads/setup.msi",
+                SecondaryResourceArgumentOrigin::RemainingExecutionArgument,
+                1,
+            );
+
+        let mounts = collect_test_secondary_resource_mounts(&[resource], 0);
+
+        assert_eq!(mounts.len(), 1);
+
+        let mount = &mounts[0];
+
+        assert_eq!(
+            mount.path_buf_representing_host_source,
+            PathBuf::from("/mnt/downloads/setup.msi"),
+        );
+
+        assert_eq!(
+            mount.path_buf_representing_container_destination,
+            PathBuf::from("/mnt/downloads/setup.msi"),
+        );
+
+        assert!(mount.boolean_flag_indicating_readonly);
+        assert!(mount.boolean_flag_indicating_try_only);
+        assert!(!mount.boolean_flag_indicating_host_directory_creation_allowed);
+
+        assert_eq!(
+            mount.mount_specification_origin_representing_authorization_source,
+            MountSpecificationOrigin::SecondaryResourceAutomaticPenetration,
+        );
+    }
+
+    #[test]
+    fn positive_penetration_authorizes_secondary_resource_parent() {
+        let resource =
+            build_discovered_secondary_resource_for_mount_authorization(
+                "/mnt/downloads/setup.msi",
+                SecondaryResourceArgumentOrigin::RemainingExecutionArgument,
+                1,
+            );
+
+        let mounts = collect_test_secondary_resource_mounts(&[resource], 1);
+
+        assert_eq!(mounts.len(), 1);
+
+        assert_eq!(
+            mounts[0].path_buf_representing_host_source,
+            PathBuf::from("/mnt/downloads"),
+        );
+
+        assert!(!mounts[0].boolean_flag_indicating_readonly);
+    }
+
+    #[test]
+    fn prefix_and_remaining_resources_receive_equivalent_authorization() {
+        let prefix_resource =
+            build_discovered_secondary_resource_for_mount_authorization(
+                "/mnt/downloads/launcher.exe",
+                SecondaryResourceArgumentOrigin::LauncherPrefixArgument,
+                2,
+            );
+
+        let remaining_resource =
+            build_discovered_secondary_resource_for_mount_authorization(
+                "/mnt/downloads/launcher.exe",
+                SecondaryResourceArgumentOrigin::RemainingExecutionArgument,
+                0,
+            );
+
+        let mounts = collect_test_secondary_resource_mounts(
+            &[prefix_resource, remaining_resource],
+            0,
+        );
+
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0], mounts[1]);
+    }
+
+    #[test]
+    fn sandbox_internal_secondary_resource_requires_no_additional_mount() {
+        let resource_path =
+            format!("{}/.wine/drive_c/setup.msi", SANDBOX_HOME);
+
+        let resource =
+            build_discovered_secondary_resource_for_mount_authorization(
+                &resource_path,
+                SecondaryResourceArgumentOrigin::RemainingExecutionArgument,
+                1,
+            );
+
+        let mounts = collect_test_secondary_resource_mounts(&[resource], 0);
+
+        assert!(mounts.is_empty());
+    }
+
+    #[test]
+    fn secondary_resource_penetration_respects_protected_home_boundary() {
+        let resource_path = format!("{}/setup.msi", HOST_HOME);
+
+        let resource =
+            build_discovered_secondary_resource_for_mount_authorization(
+                &resource_path,
+                SecondaryResourceArgumentOrigin::RemainingExecutionArgument,
+                1,
+            );
+
+        let mounts = collect_test_secondary_resource_mounts(&[resource], 3);
+
+        assert_eq!(mounts.len(), 1);
+
+        assert_eq!(
+            mounts[0].path_buf_representing_host_source,
+            PathBuf::from(resource_path),
+        );
+
+        assert!(mounts[0].boolean_flag_indicating_readonly);
+    }
+
+    #[test]
+    fn empty_secondary_resource_collection_requires_no_mounts() {
+        assert!(
+            collect_test_secondary_resource_mounts(&[], 0).is_empty()
+        );
+    }
+}
+
+#[cfg(test)]
+mod mount_specification_deduplication_tests {
+    use super::*;
+
+    fn build_test_mount_specification(
+        source: &str,
+        destination: &str,
+    ) -> MountSpecification {
+        MountSpecification {
+            mount_specification_origin_representing_authorization_source:
+                MountSpecificationOrigin::SecondaryResourceAutomaticPenetration,
+
+            path_buf_representing_host_source:
+                PathBuf::from(source),
+
+            path_buf_representing_container_destination:
+                PathBuf::from(destination),
+
+            boolean_flag_indicating_readonly: true,
+
+            boolean_flag_indicating_try_only: true,
+
+            boolean_flag_indicating_host_directory_creation_allowed: false,
+        }
+    }
+
+    #[test]
+    fn preserves_empty_mount_collection() {
+        assert!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                Vec::new(),
+            ).is_empty()
+        );
+    }
+
+    #[test]
+    fn removes_consecutive_identical_mounts() {
+        let mount = build_test_mount_specification(
+            "/host/data.bin",
+            "/resources/data.bin",
+        );
+
+        assert_eq!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                vec![mount.clone(), mount.clone(), mount.clone()],
+            ),
+            vec![mount],
+        );
+    }
+
+    #[test]
+    fn removes_duplicates_separated_by_unrelated_mounts() {
+        let first = build_test_mount_specification(
+            "/host/first.bin",
+            "/resources/first.bin",
+        );
+
+        let second = build_test_mount_specification(
+            "/host/second.bin",
+            "/resources/second.bin",
+        );
+
+        assert_eq!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                vec![first.clone(), second.clone(), first.clone()],
+            ),
+            vec![first, second],
+        );
+    }
+
+    #[test]
+    fn preserves_mounts_with_different_authorization_origins() {
+        let first = build_test_mount_specification(
+            "/host/data.bin",
+            "/resources/data.bin",
+        );
+
+        let mut second = first.clone();
+
+        second.mount_specification_origin_representing_authorization_source =
+            MountSpecificationOrigin::UserExplicitReadOnlyMount;
+
+        assert_eq!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                vec![first.clone(), second.clone()],
+            ),
+            vec![first, second],
+        );
+    }
+
+    #[test]
+    fn preserves_mounts_with_different_access_permissions() {
+        let first = build_test_mount_specification(
+            "/host/data.bin",
+            "/resources/data.bin",
+        );
+
+        let mut second = first.clone();
+        second.boolean_flag_indicating_readonly = false;
+
+        assert_eq!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                vec![first.clone(), second.clone()],
+            ),
+            vec![first, second],
+        );
+    }
+
+    #[test]
+    fn preserves_required_and_optional_mounts_independently() {
+        let first = build_test_mount_specification(
+            "/host/data.bin",
+            "/resources/data.bin",
+        );
+
+        let mut second = first.clone();
+        second.boolean_flag_indicating_try_only = false;
+
+        assert_eq!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                vec![first.clone(), second.clone()],
+            ),
+            vec![first, second],
+        );
+    }
+
+    #[test]
+    fn preserves_different_host_directory_creation_policies() {
+        let first = build_test_mount_specification(
+            "/host/directory",
+            "/resources/directory",
+        );
+
+        let mut second = first.clone();
+        second.boolean_flag_indicating_host_directory_creation_allowed = true;
+
+        assert_eq!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                vec![first.clone(), second.clone()],
+            ),
+            vec![first, second],
+        );
+    }
+
+    #[test]
+    fn preserves_different_sources_for_same_destination() {
+        let first = build_test_mount_specification(
+            "/host/first.bin",
+            "/resources/data.bin",
+        );
+
+        let second = build_test_mount_specification(
+            "/host/second.bin",
+            "/resources/data.bin",
+        );
+
+        assert_eq!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                vec![first.clone(), second.clone(), first.clone()],
+            ),
+            vec![first.clone(), second, first],
+        );
+    }
+
+    #[test]
+    fn preserves_duplicate_after_intervening_ancestor_mount() {
+        let file = build_test_mount_specification(
+            "/host/data.bin",
+            "/resources/data.bin",
+        );
+
+        let directory = build_test_mount_specification(
+            "/other/directory",
+            "/resources",
+        );
+
+        assert_eq!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                vec![file.clone(), directory.clone(), file.clone()],
+            ),
+            vec![file.clone(), directory, file],
+        );
+    }
+
+    #[test]
+    fn preserves_duplicate_after_intervening_descendant_mount() {
+        let directory = build_test_mount_specification(
+            "/host/directory",
+            "/resources",
+        );
+
+        let file = build_test_mount_specification(
+            "/other/data.bin",
+            "/resources/data.bin",
+        );
+
+        assert_eq!(
+            deduplicate_identical_mount_specifications_without_changing_overlay_order(
+                vec![directory.clone(), file.clone(), directory.clone()],
+            ),
+            vec![directory.clone(), file, directory],
+        );
+    }
+
+    #[test]
+    fn destination_overlap_is_component_aware() {
+        assert!(
+            determine_if_container_mount_destinations_overlap(
+                Path::new("/resources/data"),
+                Path::new("/resources/data/file.bin"),
+            )
+        );
+
+        assert!(
+            !determine_if_container_mount_destinations_overlap(
+                Path::new("/resources/data"),
+                Path::new("/resources/database"),
+            )
+        );
+    }
+}
+
+#[cfg(test)]
+mod ephemeral_primary_target_mount_invariant_tests {
+    use super::*;
+
+    fn build_valid_ephemeral_primary_target_mount() -> MountSpecification {
+        MountSpecification {
+            mount_specification_origin_representing_authorization_source:
+                MountSpecificationOrigin::PrimaryTargetEphemeralRelocation,
+
+            path_buf_representing_host_source:
+                PathBuf::from("/host/application.exe"),
+
+            path_buf_representing_container_destination:
+                PathBuf::from(
+                    ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX,
+                ).join("application.exe"),
+
+            boolean_flag_indicating_readonly: true,
+
+            boolean_flag_indicating_try_only: false,
+
+            boolean_flag_indicating_host_directory_creation_allowed: false,
+        }
+    }
+
+    #[test]
+    fn accepts_unique_matching_primary_target_mount() {
+        let mount = build_valid_ephemeral_primary_target_mount();
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[mount.clone()],
+                &mount,
+            ).is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_missing_primary_target_mount() {
+        let mount = build_valid_ephemeral_primary_target_mount();
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[],
+                &mount,
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_multiple_identical_primary_target_mounts() {
+        let mount = build_valid_ephemeral_primary_target_mount();
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[mount.clone(), mount.clone()],
+                &mount,
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_primary_target_mount_with_different_source() {
+        let expected = build_valid_ephemeral_primary_target_mount();
+        let mut actual = expected.clone();
+
+        actual.path_buf_representing_host_source =
+            PathBuf::from("/host/other.exe");
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[actual],
+                &expected,
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_readwrite_primary_target_mount() {
+        let mut mount = build_valid_ephemeral_primary_target_mount();
+
+        mount.boolean_flag_indicating_readonly = false;
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[mount.clone()],
+                &mount,
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_optional_primary_target_mount() {
+        let mut mount = build_valid_ephemeral_primary_target_mount();
+
+        mount.boolean_flag_indicating_try_only = true;
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[mount.clone()],
+                &mount,
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_host_directory_creation_for_primary_target_mount() {
+        let mut mount = build_valid_ephemeral_primary_target_mount();
+
+        mount.boolean_flag_indicating_host_directory_creation_allowed = true;
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[mount.clone()],
+                &mount,
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_mount_over_ephemeral_runtime_directory_itself() {
+        let mut mount = build_valid_ephemeral_primary_target_mount();
+
+        mount.path_buf_representing_container_destination =
+            PathBuf::from(
+                ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX,
+            );
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[mount.clone()],
+                &mount,
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_primary_target_mount_outside_ephemeral_runtime_directory() {
+        let mut mount = build_valid_ephemeral_primary_target_mount();
+
+        mount.path_buf_representing_container_destination =
+            PathBuf::from("/other/application.exe");
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[mount.clone()],
+                &mount,
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_primary_target_mount_in_nested_runtime_subdirectory() {
+        let mut mount = build_valid_ephemeral_primary_target_mount();
+
+        mount.path_buf_representing_container_destination =
+            PathBuf::from(
+                ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX,
+            ).join("nested/application.exe");
+
+        assert!(
+            validate_ephemeral_primary_target_mount_authorization(
+                &[mount.clone()],
+                &mount,
+            ).is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod user_explicit_mount_authorization_consistency_tests {
+    use super::*;
+
+    fn build_test_explicit_mount(
+        source: &str,
+        destination: &str,
+        readonly: bool,
+    ) -> MountSpecification {
+        MountSpecification {
+            mount_specification_origin_representing_authorization_source:
+                if readonly {
+                    MountSpecificationOrigin::UserExplicitReadOnlyMount
+                } else {
+                    MountSpecificationOrigin::UserExplicitReadWriteMount
+                },
+
+            path_buf_representing_host_source:
+                PathBuf::from(source),
+
+            path_buf_representing_container_destination:
+                PathBuf::from(destination),
+
+            boolean_flag_indicating_readonly: readonly,
+
+            boolean_flag_indicating_try_only: false,
+
+            boolean_flag_indicating_host_directory_creation_allowed: false,
+        }
+    }
+
+    #[test]
+    fn accepts_empty_mount_collection() {
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[],
+            ).is_ok()
+        );
+    }
+
+    #[test]
+    fn accepts_single_explicit_mount() {
+        let mount = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            true,
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[mount],
+            ).is_ok()
+        );
+    }
+
+    #[test]
+    fn accepts_identical_explicit_mounts() {
+        let mount = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            true,
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[mount.clone(), mount],
+            ).is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_permissions_for_same_destination() {
+        let readonly = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            true,
+        );
+
+        let readwrite = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            false,
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[readonly, readwrite],
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_permission_conflict_independently_of_order() {
+        let readonly = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            true,
+        );
+
+        let readwrite = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            false,
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[readwrite, readonly],
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_sources_for_same_destination() {
+        let first = build_test_explicit_mount(
+            "/host/first",
+            "/game",
+            true,
+        );
+
+        let second = build_test_explicit_mount(
+            "/host/second",
+            "/game",
+            true,
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[first, second],
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_sources_and_permissions() {
+        let first = build_test_explicit_mount(
+            "/host/first",
+            "/game",
+            true,
+        );
+
+        let second = build_test_explicit_mount(
+            "/host/second",
+            "/game",
+            false,
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[first, second],
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn accepts_same_source_at_different_destinations() {
+        let first = build_test_explicit_mount(
+            "/host/game",
+            "/game-readonly",
+            true,
+        );
+
+        let second = build_test_explicit_mount(
+            "/host/game",
+            "/game-readwrite",
+            false,
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[first, second],
+            ).is_ok()
+        );
+    }
+
+    #[test]
+    fn accepts_nested_explicit_mount_destinations() {
+        let parent = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            true,
+        );
+
+        let child = build_test_explicit_mount(
+            "/host/game/saves",
+            "/game/saves",
+            false,
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[parent.clone(), child.clone()],
+            ).is_ok()
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[child, parent],
+            ).is_ok()
+        );
+    }
+
+    #[test]
+    fn detects_conflicts_separated_by_unrelated_mounts() {
+        let first = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            true,
+        );
+
+        let unrelated = build_test_explicit_mount(
+            "/host/data",
+            "/data",
+            true,
+        );
+
+        let conflicting = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            false,
+        );
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[first, unrelated, conflicting],
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn leaves_automatic_mount_conflicts_to_separate_policy() {
+        let explicit = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            true,
+        );
+
+        let mut automatic = build_test_explicit_mount(
+            "/host/game",
+            "/game",
+            false,
+        );
+
+        automatic.mount_specification_origin_representing_authorization_source =
+            MountSpecificationOrigin::SecondaryResourceAutomaticPenetration;
+
+        assert!(
+            validate_user_explicit_mount_authorization_consistency(
+                &[explicit, automatic],
+            ).is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
+mod user_explicit_mount_dependency_ordering_tests {
+    use super::*;
+
+    fn build_test_mount(
+        destination: &str,
+        origin: MountSpecificationOrigin,
+    ) -> MountSpecification {
+        MountSpecification {
+            mount_specification_origin_representing_authorization_source:
+                origin,
+
+            path_buf_representing_host_source:
+                PathBuf::from(destination),
+
+            path_buf_representing_container_destination:
+                PathBuf::from(destination),
+
+            boolean_flag_indicating_readonly:
+                origin != MountSpecificationOrigin::UserExplicitReadWriteMount,
+
+            boolean_flag_indicating_try_only: false,
+
+            boolean_flag_indicating_host_directory_creation_allowed: false,
+        }
+    }
+
+    fn readonly_mount(destination: &str) -> MountSpecification {
+        build_test_mount(
+            destination,
+            MountSpecificationOrigin::UserExplicitReadOnlyMount,
+        )
+    }
+
+    fn readwrite_mount(destination: &str) -> MountSpecification {
+        build_test_mount(
+            destination,
+            MountSpecificationOrigin::UserExplicitReadWriteMount,
+        )
+    }
+
+    #[test]
+    fn accepts_empty_mount_collection() {
+        let mut mounts = Vec::new();
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert!(mounts.is_empty());
+    }
+
+    #[test]
+    fn moves_parent_before_child() {
+        let parent = readonly_mount("/game");
+        let child = readwrite_mount("/game/saves");
+
+        let mut mounts = vec![child.clone(), parent.clone()];
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert_eq!(mounts, vec![parent, child]);
+    }
+
+    #[test]
+    fn preserves_already_correct_parent_child_order() {
+        let parent = readonly_mount("/game");
+        let child = readwrite_mount("/game/saves");
+
+        let original = vec![parent, child];
+        let mut mounts = original.clone();
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert_eq!(mounts, original);
+    }
+
+    #[test]
+    fn resolves_multiple_levels_of_ancestor_dependencies() {
+        let parent = readonly_mount("/game");
+        let child = readwrite_mount("/game/saves");
+        let grandchild = readonly_mount("/game/saves/archive");
+
+        let mut mounts = vec![
+            grandchild.clone(),
+            child.clone(),
+            parent.clone(),
+        ];
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert_eq!(mounts, vec![parent, child, grandchild]);
+    }
+
+    #[test]
+    fn preserves_unrelated_mount_order_when_no_dependencies_exist() {
+        let original = vec![
+            readonly_mount("/long/directory/path"),
+            readwrite_mount("/short"),
+            readonly_mount("/another/path"),
+        ];
+
+        let mut mounts = original.clone();
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert_eq!(mounts, original);
+    }
+
+    #[test]
+    fn preserves_sibling_mount_order() {
+        let parent = readonly_mount("/game");
+        let first = readwrite_mount("/game/saves");
+        let second = readwrite_mount("/game/cache");
+
+        let mut mounts = vec![
+            first.clone(),
+            second.clone(),
+            parent.clone(),
+        ];
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert_eq!(mounts, vec![parent, first, second]);
+    }
+
+    #[test]
+    fn does_not_treat_string_prefix_as_ancestor_dependency() {
+        let original = vec![
+            readwrite_mount("/database"),
+            readonly_mount("/data"),
+        ];
+
+        let mut mounts = original.clone();
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert_eq!(mounts, original);
+    }
+
+    #[test]
+    fn preserves_nonexplicit_mount_positions() {
+        let engine = build_test_mount(
+            "/runner",
+            MountSpecificationOrigin::WineEngineAutomaticAccess,
+        );
+
+        let integration = build_test_mount(
+            "/run/user/1000/bus",
+            MountSpecificationOrigin::HostRuntimeIntegration,
+        );
+
+        let parent = readonly_mount("/game");
+        let child = readwrite_mount("/game/saves");
+
+        let mut mounts = vec![
+            engine.clone(),
+            child.clone(),
+            integration.clone(),
+            parent.clone(),
+        ];
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert_eq!(
+            mounts,
+            vec![engine, parent, integration, child],
+        );
+    }
+
+    #[test]
+    fn preserves_identical_mounts_for_subsequent_deduplication() {
+        let parent = readonly_mount("/game");
+        let child = readwrite_mount("/game/saves");
+
+        let mut mounts = vec![
+            child.clone(),
+            parent.clone(),
+            parent.clone(),
+        ];
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert_eq!(
+            mounts,
+            vec![parent.clone(), parent, child],
+        );
+    }
+
+    #[test]
+    fn repeated_ordering_is_idempotent() {
+        let mut mounts = vec![
+            readwrite_mount("/game/saves"),
+            readonly_mount("/data"),
+            readonly_mount("/game"),
+        ];
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        let expected = mounts.clone();
+
+        reorder_user_explicit_mount_specifications_by_ancestor_dependencies(
+            &mut mounts,
+        );
+
+        assert_eq!(mounts, expected);
+    }
+}
+
+#[cfg(test)]
+mod host_runtime_integration_authorization_priority_tests {
+    use super::*;
+
+    fn build_test_mount(
+        destination: &str,
+        origin: MountSpecificationOrigin,
+        try_only: bool,
+    ) -> MountSpecification {
+        MountSpecification {
+            mount_specification_origin_representing_authorization_source:
+                origin,
+
+            path_buf_representing_host_source:
+                PathBuf::from(destination),
+
+            path_buf_representing_container_destination:
+                PathBuf::from(destination),
+
+            boolean_flag_indicating_readonly:
+                origin == MountSpecificationOrigin::UserExplicitReadOnlyMount,
+
+            boolean_flag_indicating_try_only: try_only,
+
+            boolean_flag_indicating_host_directory_creation_allowed: false,
+        }
+    }
+
+    fn explicit_mount(destination: &str) -> MountSpecification {
+        build_test_mount(
+            destination,
+            MountSpecificationOrigin::UserExplicitReadOnlyMount,
+            false,
+        )
+    }
+
+    fn integration_mount(destination: &str) -> MountSpecification {
+        build_test_mount(
+            destination,
+            MountSpecificationOrigin::HostRuntimeIntegration,
+            true,
+        )
+    }
+
+    #[test]
+    fn preserves_empty_mount_collection() {
+        assert!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                Vec::new(),
+            ).is_empty()
+        );
+    }
+
+    #[test]
+    fn preserves_integration_without_explicit_mounts() {
+        let original = vec![
+            integration_mount("/run/user/1000/bus"),
+            integration_mount("/tmp/.X11-unix"),
+        ];
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                original.clone(),
+            ),
+            original,
+        );
+    }
+
+    #[test]
+    fn suppresses_integration_at_same_destination() {
+        let explicit = explicit_mount("/run/user/1000/bus");
+        let integration = integration_mount("/run/user/1000/bus");
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                vec![explicit.clone(), integration],
+            ),
+            vec![explicit],
+        );
+    }
+
+    #[test]
+    fn suppresses_integration_inside_explicit_mount() {
+        let explicit = explicit_mount("/run/user/1000");
+        let integration = integration_mount("/run/user/1000/bus");
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                vec![explicit.clone(), integration],
+            ),
+            vec![explicit],
+        );
+    }
+
+    #[test]
+    fn suppresses_integration_ancestor_of_explicit_mount() {
+        let explicit = explicit_mount("/tmp/.X11-unix/X0");
+        let integration = integration_mount("/tmp/.X11-unix");
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                vec![explicit.clone(), integration],
+            ),
+            vec![explicit],
+        );
+    }
+
+    #[test]
+    fn preserves_unrelated_integration() {
+        let original = vec![
+            explicit_mount("/game"),
+            integration_mount("/tmp/.X11-unix"),
+        ];
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                original.clone(),
+            ),
+            original,
+        );
+    }
+
+    #[test]
+    fn suppression_is_independent_of_original_mount_order() {
+        let explicit = explicit_mount("/run/user/1000");
+        let integration = integration_mount("/run/user/1000/bus");
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                vec![integration, explicit.clone()],
+            ),
+            vec![explicit],
+        );
+    }
+
+    #[test]
+    fn preserves_required_host_runtime_integration_for_separate_validation() {
+        let original = vec![
+            explicit_mount("/run/user/1000"),
+            build_test_mount(
+                "/run/user/1000/bus",
+                MountSpecificationOrigin::HostRuntimeIntegration,
+                false,
+            ),
+        ];
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                original.clone(),
+            ),
+            original,
+        );
+    }
+
+    #[test]
+    fn preserves_other_automatic_mount_origins() {
+        let original = vec![
+            explicit_mount("/runner"),
+            build_test_mount(
+                "/runner",
+                MountSpecificationOrigin::WineEngineAutomaticAccess,
+                false,
+            ),
+            build_test_mount(
+                "/runner/data",
+                MountSpecificationOrigin::SecondaryResourceAutomaticPenetration,
+                true,
+            ),
+        ];
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                original.clone(),
+            ),
+            original,
+        );
+    }
+
+    #[test]
+    fn uses_component_aware_path_overlap() {
+        let original = vec![
+            explicit_mount("/data"),
+            integration_mount("/database"),
+        ];
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                original.clone(),
+            ),
+            original,
+        );
+    }
+
+    #[test]
+    fn preserves_relative_order_of_remaining_mounts() {
+        let first = integration_mount("/unrelated-first");
+        let explicit = explicit_mount("/game");
+        let overlapping = integration_mount("/game/socket");
+        let last = integration_mount("/unrelated-last");
+
+        assert_eq!(
+            suppress_optional_host_runtime_integration_mounts_overlapping_user_explicit_authorizations(
+                vec![
+                    first.clone(),
+                    explicit.clone(),
+                    overlapping,
+                    last.clone(),
+                ],
+            ),
+            vec![first, explicit, last],
+        );
+    }
 }

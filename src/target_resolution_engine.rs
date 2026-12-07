@@ -1,3 +1,8 @@
+use crate::core_data_structures::{
+    DiscoveredSecondaryResource,
+    SecondaryResourceArgumentOrigin,
+};
+
 use std::path::{Path, PathBuf};
 
 use crate::core_data_structures::{TargetCategory, TargetSpecification, SandboxContext, ResolvedWineEngine, WineEngineAccessPolicy};
@@ -152,6 +157,93 @@ fn probe_host_physical_entity(
     None
 }
 
+/// 次级资源探针：仅识别显式 Unix 文件路径。
+/// 不搜索 PATH，不搜索 Runner 目录，不补全扩展名。
+/// 裸文件名及 Windows 路径始终交由 Wine 自行解释。
+fn resolve_secondary_resource_path(
+    raw_argument: &str,
+    current_directory: &Path,
+    home_directory: Option<&Path>,
+) -> Option<PathBuf> {
+    if !raw_argument.contains("/")
+        || raw_argument.contains(char::from(92))
+        || raw_argument.contains(":")
+        || raw_argument.starts_with("-")
+    {
+        return None;
+    }
+
+    let path = Path::new(raw_argument);
+
+    let candidate = if raw_argument.starts_with("~/") {
+        home_directory?.join(path.strip_prefix("~").ok()?)
+    } else if raw_argument.starts_with("~") {
+        return None;
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        current_directory.join(path)
+    };
+
+    let canonical_path = std::fs::canonicalize(candidate).ok()?;
+
+    if !std::fs::metadata(&canonical_path).ok()?.is_file() {
+        return None;
+    }
+
+    Some(canonical_path)
+}
+
+/// 从已经完成结构调整的参数集合中统一发现次级物理资源。
+/// 不改变原始参数内容、顺序及数量。
+fn discover_secondary_resources_from_argument_collections(
+    slice_of_strings_representing_launcher_prefix_commands: &[String],
+    slice_of_strings_representing_remaining_execution_arguments: &[String],
+    path_slice_representing_host_current_directory: &Path,
+    option_representing_host_home_directory: Option<&Path>,
+) -> Vec<DiscoveredSecondaryResource> {
+    let mut vector_of_discovered_secondary_resources = Vec::new();
+
+    for (
+        secondary_resource_argument_origin_representing_argument_collection,
+        slice_of_strings_representing_candidate_arguments,
+    ) in [
+        (
+            SecondaryResourceArgumentOrigin::LauncherPrefixArgument,
+            slice_of_strings_representing_launcher_prefix_commands,
+        ),
+        (
+            SecondaryResourceArgumentOrigin::RemainingExecutionArgument,
+            slice_of_strings_representing_remaining_execution_arguments,
+        ),
+    ] {
+        for (
+            unsigned_integer_representing_argument_index_within_collection,
+            string_representing_original_resource_argument,
+        ) in slice_of_strings_representing_candidate_arguments.iter().enumerate() {
+            if let Some(
+                path_buf_representing_canonicalized_host_resource_file,
+            ) = resolve_secondary_resource_path(
+                string_representing_original_resource_argument,
+                path_slice_representing_host_current_directory,
+                option_representing_host_home_directory,
+            ) {
+                vector_of_discovered_secondary_resources.push(
+                    DiscoveredSecondaryResource {
+                        secondary_resource_argument_origin_representing_argument_collection,
+                        unsigned_integer_representing_argument_index_within_collection,
+                        string_representing_original_resource_argument:
+                            string_representing_original_resource_argument.clone(),
+                        path_buf_representing_canonicalized_host_resource_file,
+                    },
+                );
+            }
+        }
+    }
+
+    vector_of_discovered_secondary_resources
+}
+
 /// 检查宿主物理文件是否具备基本执行条件，并返回规范化路径。
 fn probe_engine_executable(path: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -223,7 +315,6 @@ struct IntermediateScannedArgumentsCollection {
     option_representing_primary_target_raw_input: Option<String>,
     option_representing_absolute_path_to_primary_target_executable: Option<PathBuf>,
     vector_of_strings_representing_launcher_prefix_commands: Vec<String>,
-    vector_of_path_bufs_representing_secondary_penetration_mount_sources: Vec<PathBuf>,
     vector_of_strings_representing_remaining_cli_arguments: Vec<String>,
     boolean_flag_indicating_primary_target_found: bool,
 }
@@ -252,21 +343,9 @@ fn collect_cli_target_and_arguments(
     collection.option_representing_primary_target_raw_input =
         Some(primary_target);
 
-    for argument in arguments {
-        if let Some(physical_path) =
-            probe_host_physical_entity(&argument, active_engine_bin_dir)
-        {
-            if let Some(parent) = physical_path.parent() {
-                collection
-                    .vector_of_path_bufs_representing_secondary_penetration_mount_sources
-                    .push(parent.to_path_buf());
-            }
-        }
-
-        collection
-            .vector_of_strings_representing_remaining_cli_arguments
-            .push(argument);
-    }
+    collection
+        .vector_of_strings_representing_remaining_cli_arguments
+        .extend(arguments);
 }
 
 /// 子步骤 3.1：执行多参数物理探针扫描，基于模式严格互斥原则处理 CLI 与 TOML
@@ -281,7 +360,6 @@ fn scan_and_collect_physical_entities_and_prefixes(
         option_representing_primary_target_raw_input: None,
         option_representing_absolute_path_to_primary_target_executable: None,
         vector_of_strings_representing_launcher_prefix_commands: Vec::new(),
-        vector_of_path_bufs_representing_secondary_penetration_mount_sources: Vec::new(),
         vector_of_strings_representing_remaining_cli_arguments: Vec::new(),
         boolean_flag_indicating_primary_target_found: false,
     };
@@ -330,20 +408,15 @@ fn scan_and_collect_physical_entities_and_prefixes(
             collection.option_representing_absolute_path_to_primary_target_executable = Some(path_buf_representing_primary_physical_path);
         }
 
-        // 2. 收集前缀 (WINER_EXE_PRE)，若为物理补丁文件，自动追加二次挂载源
-        let string_representing_resolved_prefix_cmd = pyramid.resolve_configuration_value("WINER_EXE_PRE", "");
-        for string_slice_representing_prefix_token in string_representing_resolved_prefix_cmd.split_whitespace() {
-            if !string_slice_representing_prefix_token.is_empty() {
-                if let Some(path_buf_representing_prefix_physical_path) = probe_host_physical_entity(string_slice_representing_prefix_token, option_representing_active_engine_bin_dir) {
-                    if let Some(path_slice_representing_parent) = path_buf_representing_prefix_physical_path.parent() {
-                        collection.vector_of_path_bufs_representing_secondary_penetration_mount_sources.push(path_slice_representing_parent.to_path_buf());
-                    }
-                    collection.vector_of_strings_representing_launcher_prefix_commands.push(path_buf_representing_prefix_physical_path.to_string_lossy().into_owned());
-                } else {
-                    collection.vector_of_strings_representing_launcher_prefix_commands.push(string_slice_representing_prefix_token.to_string());
-                }
-            }
-        }
+        // 2. 原样收集前缀参数，次级资源发现由后续统一阶段负责。
+        let string_representing_resolved_prefix_cmd =
+            pyramid.resolve_configuration_value("WINER_EXE_PRE", "");
+
+        collection.vector_of_strings_representing_launcher_prefix_commands =
+            string_representing_resolved_prefix_cmd
+                .split_whitespace()
+                .map(String::from)
+                .collect();
 
         // 3. 收集主目标参数 (WINER_EXE_ARGS)
         let string_representing_resolved_exe_args = pyramid.resolve_configuration_value("WINER_EXE_ARGS", "");
@@ -476,7 +549,7 @@ fn disambiguate_target_intent_and_build_specification(
         string_representing_raw_user_input_target: scanned_collection.option_representing_primary_target_raw_input.unwrap(),
         option_representing_absolute_path_to_primary_target_executable: scanned_collection.option_representing_absolute_path_to_primary_target_executable,
         vector_of_strings_representing_launcher_prefix_commands: scanned_collection.vector_of_strings_representing_launcher_prefix_commands,
-        vector_of_path_bufs_representing_secondary_penetration_mount_sources: scanned_collection.vector_of_path_bufs_representing_secondary_penetration_mount_sources,
+        vector_of_discovered_secondary_resources: Vec::new(),
         target_category_enum_representing_execution_type,
         vector_of_strings_representing_remaining_cli_arguments: scanned_collection.vector_of_strings_representing_remaining_cli_arguments,
     }
@@ -647,6 +720,29 @@ pub fn resolve_target_executable_and_validate_via_multi_arg_scanner(
         &mut target,
         &desktop_resolution,
     );
+
+    // 步骤 4：参数结构已经稳定，统一发现次级物理资源。
+    match std::env::current_dir() {
+        Ok(path_buf_representing_host_current_directory) => {
+            target.vector_of_discovered_secondary_resources =
+                discover_secondary_resources_from_argument_collections(
+                    &target.vector_of_strings_representing_launcher_prefix_commands,
+                    &target.vector_of_strings_representing_remaining_cli_arguments,
+                    &path_buf_representing_host_current_directory,
+                    Some(
+                        &sandbox_context_representing_runtime_environment
+                            .path_buf_representing_host_home_directory,
+                    ),
+                );
+        }
+
+        Err(error) => {
+            eprintln!(
+                "[bwrap-winer] WARNING: Cannot establish host current directory for secondary resource discovery: {}.",
+                error,
+            );
+        }
+    }
 
     target
 }
@@ -1219,8 +1315,6 @@ mod target_classification_tests {
                 None,
             vector_of_strings_representing_launcher_prefix_commands:
                 strings(prefixes),
-            vector_of_path_bufs_representing_secondary_penetration_mount_sources:
-                Vec::new(),
             vector_of_strings_representing_remaining_cli_arguments:
                 strings(arguments),
             boolean_flag_indicating_primary_target_found: false,
@@ -1572,8 +1666,6 @@ mod cli_target_anchoring_tests {
                     None,
                 vector_of_strings_representing_launcher_prefix_commands:
                     Vec::new(),
-                vector_of_path_bufs_representing_secondary_penetration_mount_sources:
-                    Vec::new(),
                 vector_of_strings_representing_remaining_cli_arguments:
                     Vec::new(),
                 boolean_flag_indicating_primary_target_found: false,
@@ -1593,6 +1685,219 @@ mod cli_target_anchoring_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn secondary_resource_ignores_existing_bare_filename() {
+        let f = Fixture::new();
+        f.file("setup.msi");
+        f.file("echo");
+
+        for argument in ["setup.msi", "echo", "--help", ""] {
+            assert_eq!(
+                resolve_secondary_resource_path(
+                    argument, &f.root, Some(&f.root),
+                ),
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_resource_accepts_explicit_absolute_path() {
+        let f = Fixture::new();
+        let file = f.file("setup.msi");
+
+        assert_eq!(
+            resolve_secondary_resource_path(
+                file.to_str().unwrap(), &f.root, None,
+            ),
+            Some(file),
+        );
+    }
+
+    #[test]
+    fn secondary_resource_accepts_explicit_relative_path() {
+        let f = Fixture::new();
+        let file = f.file("setup.msi");
+
+        assert_eq!(
+            resolve_secondary_resource_path(
+                "./setup.msi", &f.root, None,
+            ),
+            Some(file),
+        );
+    }
+
+    #[test]
+    fn secondary_resource_accepts_nested_relative_path() {
+        let f = Fixture::new();
+        fs::create_dir(f.root.join("resources")).unwrap();
+        let file = f.file("resources/data.bin");
+
+        assert_eq!(
+            resolve_secondary_resource_path(
+                "resources/data.bin", &f.root, None,
+            ),
+            Some(file),
+        );
+    }
+
+    #[test]
+    fn secondary_resource_accepts_parent_relative_path() {
+        let f = Fixture::new();
+        let file = f.file("setup.msi");
+        let child = f.root.join("child");
+        fs::create_dir(&child).unwrap();
+
+        assert_eq!(
+            resolve_secondary_resource_path(
+                "../setup.msi", &child, None,
+            ),
+            Some(file),
+        );
+    }
+
+    #[test]
+    fn secondary_resource_expands_home_path() {
+        let f = Fixture::new();
+        let file = f.file("setup.msi");
+
+        assert_eq!(
+            resolve_secondary_resource_path(
+                "~/setup.msi", &f.root, Some(&f.root),
+            ),
+            Some(file),
+        );
+
+        assert_eq!(
+            resolve_secondary_resource_path(
+                "~/setup.msi", &f.root, None,
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn secondary_resource_does_not_append_exe() {
+        let f = Fixture::new();
+        f.file("game.exe");
+
+        assert_eq!(
+            resolve_secondary_resource_path(
+                "./game", &f.root, None,
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn secondary_resource_ignores_windows_paths() {
+        let f = Fixture::new();
+        fs::create_dir(f.root.join("C:")).unwrap();
+        f.file("C:/setup.msi");
+
+        for argument in [
+            r"C:\setup.msi",
+            "C:/setup.msi",
+            r"\\server\share\setup.msi",
+        ] {
+            assert_eq!(
+                resolve_secondary_resource_path(
+                    argument, &f.root, None,
+                ),
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_resource_rejects_missing_files_and_directories() {
+        let f = Fixture::new();
+        fs::create_dir(f.root.join("directory")).unwrap();
+
+        for argument in ["./missing.msi", "./directory", "./"] {
+            assert_eq!(
+                resolve_secondary_resource_path(
+                    argument, &f.root, None,
+                ),
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_resource_canonicalizes_symlink() {
+        let f = Fixture::new();
+        let file = f.file("original.msi");
+
+        std::os::unix::fs::symlink(
+            &file, f.root.join("alias.msi"),
+        ).unwrap();
+
+        assert_eq!(
+            resolve_secondary_resource_path(
+                "./alias.msi", &f.root, None,
+            ),
+            Some(file),
+        );
+    }
+
+    #[test]
+    fn cli_secondary_resources_ignore_bare_names_and_preserve_arguments() {
+        let f = Fixture::new();
+        f.file("setup.msi");
+        f.file("echo");
+        let resource = f.file("data.bin");
+        let resource_argument = resource.to_string_lossy().into_owned();
+
+        let arguments = vec![
+            String::from("setup.msi"),
+            String::from("echo"),
+            String::from("--help"),
+            String::new(),
+            resource_argument,
+        ];
+
+        let mut command = vec![
+            f.root.join("missing-command")
+                .to_string_lossy().into_owned(),
+        ];
+        command.extend(arguments.clone());
+
+        let scanned = f.scan(command);
+
+        assert!(!scanned.boolean_flag_indicating_primary_target_found);
+
+        assert_eq!(
+            scanned.vector_of_strings_representing_remaining_cli_arguments,
+            arguments,
+        );
+
+        let discovered_resources =
+            discover_secondary_resources_from_argument_collections(
+                &scanned.vector_of_strings_representing_launcher_prefix_commands,
+                &scanned.vector_of_strings_representing_remaining_cli_arguments,
+                &f.root,
+                Some(&f.root),
+            );
+
+        assert_eq!(
+            discovered_resources
+                .iter()
+                .map(|discovered_resource| {
+                    discovered_resource
+                        .path_buf_representing_canonicalized_host_resource_file
+                        .clone()
+                })
+                .collect::<Vec<PathBuf>>(),
+            vec![resource],
+        );
+
+        assert!(
+            scanned.vector_of_strings_representing_launcher_prefix_commands
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1630,10 +1935,208 @@ mod cli_target_anchoring_tests {
             vec![resource.to_string_lossy().into_owned()],
         );
 
+        let discovered_resources =
+            discover_secondary_resources_from_argument_collections(
+                &scanned.vector_of_strings_representing_launcher_prefix_commands,
+                &scanned.vector_of_strings_representing_remaining_cli_arguments,
+                &f.root,
+                Some(&f.root),
+            );
+
         assert_eq!(
-            scanned.vector_of_path_bufs_representing_secondary_penetration_mount_sources,
-            vec![f.root.clone()],
+            discovered_resources
+                .iter()
+                .map(|discovered_resource| {
+                    discovered_resource
+                        .path_buf_representing_canonicalized_host_resource_file
+                        .clone()
+                })
+                .collect::<Vec<PathBuf>>(),
+            vec![resource],
         );
+    }
+
+    #[test]
+    fn structured_secondary_discovery_uses_final_desktop_prefix_indices() {
+        let f = Fixture::new();
+        let resource = f.file("launcher.exe");
+
+        let mut scanned = f.scan(vec![
+            f.root.join("missing-command")
+                .to_string_lossy()
+                .into_owned(),
+        ]);
+
+        scanned
+            .vector_of_strings_representing_launcher_prefix_commands
+            .push(String::from("./launcher.exe"));
+
+        let mut target =
+            disambiguate_target_intent_and_build_specification(
+                scanned,
+                PathBuf::from("/unused-test-runner/bin/wine"),
+            );
+
+        inject_virtual_desktop_prefix_if_configured_and_safe(
+            &mut target,
+            "1920x1080",
+        );
+
+        target.vector_of_discovered_secondary_resources =
+            discover_secondary_resources_from_argument_collections(
+                &target.vector_of_strings_representing_launcher_prefix_commands,
+                &target.vector_of_strings_representing_remaining_cli_arguments,
+                &f.root,
+                Some(&f.root),
+            );
+
+        assert_eq!(
+            target.vector_of_strings_representing_launcher_prefix_commands,
+            vec![
+                String::from("explorer"),
+                String::from("/desktop=sandbox,1920x1080"),
+                String::from("./launcher.exe"),
+            ],
+        );
+
+        assert_eq!(
+            target.vector_of_discovered_secondary_resources,
+            vec![
+                DiscoveredSecondaryResource {
+                    secondary_resource_argument_origin_representing_argument_collection:
+                        SecondaryResourceArgumentOrigin::LauncherPrefixArgument,
+                    unsigned_integer_representing_argument_index_within_collection:
+                        2,
+                    string_representing_original_resource_argument:
+                        String::from("./launcher.exe"),
+                    path_buf_representing_canonicalized_host_resource_file:
+                        resource,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn structured_secondary_discovery_preserves_argument_origin_and_index() {
+        let f = Fixture::new();
+        let resource = f.file("resource.bin");
+
+        let prefixes = vec![
+            String::from("explorer"),
+            String::from("/desktop=sandbox,1920x1080"),
+            String::from("./resource.bin"),
+        ];
+
+        let arguments = vec![
+            String::from("--input"),
+            String::from("./resource.bin"),
+            String::from("resource.bin"),
+        ];
+
+        let resources =
+            discover_secondary_resources_from_argument_collections(
+                &prefixes,
+                &arguments,
+                &f.root,
+                Some(&f.root),
+            );
+
+        assert_eq!(resources.len(), 2);
+
+        assert_eq!(
+            resources[0],
+            DiscoveredSecondaryResource {
+                secondary_resource_argument_origin_representing_argument_collection:
+                    SecondaryResourceArgumentOrigin::LauncherPrefixArgument,
+                unsigned_integer_representing_argument_index_within_collection:
+                    2,
+                string_representing_original_resource_argument:
+                    String::from("./resource.bin"),
+                path_buf_representing_canonicalized_host_resource_file:
+                    resource.clone(),
+            },
+        );
+
+        assert_eq!(
+            resources[1],
+            DiscoveredSecondaryResource {
+                secondary_resource_argument_origin_representing_argument_collection:
+                    SecondaryResourceArgumentOrigin::RemainingExecutionArgument,
+                unsigned_integer_representing_argument_index_within_collection:
+                    1,
+                string_representing_original_resource_argument:
+                    String::from("./resource.bin"),
+                path_buf_representing_canonicalized_host_resource_file:
+                    resource,
+            },
+        );
+    }
+
+    #[test]
+    fn structured_secondary_discovery_preserves_repeated_resource_occurrences() {
+        let f = Fixture::new();
+        let resource = f.file("resource.bin");
+
+        let arguments = vec![
+            String::from("./resource.bin"),
+            String::from("--separator"),
+            String::from("./resource.bin"),
+        ];
+
+        let resources =
+            discover_secondary_resources_from_argument_collections(
+                &[],
+                &arguments,
+                &f.root,
+                None,
+            );
+
+        assert_eq!(resources.len(), 2);
+
+        assert_eq!(
+            resources[0]
+                .unsigned_integer_representing_argument_index_within_collection,
+            0,
+        );
+
+        assert_eq!(
+            resources[1]
+                .unsigned_integer_representing_argument_index_within_collection,
+            2,
+        );
+
+        for discovered_resource in resources {
+            assert_eq!(
+                discovered_resource
+                    .path_buf_representing_canonicalized_host_resource_file,
+                resource,
+            );
+        }
+    }
+
+    #[test]
+    fn structured_secondary_discovery_ignores_nonresource_arguments() {
+        let f = Fixture::new();
+        f.file("resource.bin");
+
+        let arguments = vec![
+            String::from("resource.bin"),
+            String::from("--input"),
+            String::from(""),
+            String::from("./missing.bin"),
+            String::from("C:/resource.bin"),
+            String::from("./"),
+        ];
+
+        let resources =
+            discover_secondary_resources_from_argument_collections(
+                &[],
+                &arguments,
+                &f.root,
+                None,
+            );
+
+        assert!(resources.is_empty());
     }
 
     #[test]

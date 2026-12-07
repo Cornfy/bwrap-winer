@@ -4,6 +4,8 @@ mod configuration_management;
 mod target_resolution_engine;
 mod sandbox_mount_pipeline;
 mod process_execution_builder;
+mod execution_path_planning;
+mod runtime_resource_diagnostics;
 
 // 引入我们将要在其他模块中定义的核心组件
 use core_data_structures::SandboxContext;
@@ -18,6 +20,7 @@ use target_resolution_engine::{
     resolve_wine_engine,
     resolve_target_executable_and_validate_via_multi_arg_scanner,
 };
+use execution_path_planning::resolve_primary_target_execution_plan;
 use sandbox_mount_pipeline::{
     collect_mount_specifications,
     resolve_and_heal_mounts,
@@ -108,16 +111,24 @@ fn main() {
     // =========================================================================
 
     // 9. [核心] 执行多参数物理实体探针扫描与意图结算
-    let target_specification_representing_validated_execution = resolve_target_executable_and_validate_via_multi_arg_scanner(
+    let mut target_specification_representing_validated_execution = resolve_target_executable_and_validate_via_multi_arg_scanner(
         vector_of_strings_representing_raw_target_and_arguments,
         &sandbox_context_representing_runtime_environment,
         &resolved_wine_engine,
     );
 
+    // 统一结算主目标在沙箱内部的执行参数及工作目录。
+    let primary_target_execution_plan_representing_resolved_sandbox_paths =
+        resolve_primary_target_execution_plan(
+            &sandbox_context_representing_runtime_environment,
+            &target_specification_representing_validated_execution,
+        );
+
     // 10. [核心] 通过通用安全门禁生成穿透挂载清单
     let vector_of_mount_specifications = collect_mount_specifications(
         &sandbox_context_representing_runtime_environment,
         &target_specification_representing_validated_execution,
+        &primary_target_execution_plan_representing_resolved_sandbox_paths,
         &resolved_wine_engine,
     );
 
@@ -128,10 +139,43 @@ fn main() {
             &sandbox_context_representing_runtime_environment,
         );
 
+
+
+    // 验证最终挂载覆盖关系不会破坏必要执行资源。
+    if let Err(error) =
+        crate::execution_path_planning::validate_required_execution_resource_consistency(
+            &sandbox_context_representing_runtime_environment,
+            &primary_target_execution_plan_representing_resolved_sandbox_paths,
+            &resolved_wine_engine,
+            &vector_of_verified_mount_specifications,
+        )
+    {
+        eprintln!(
+            "[bwrap-winer] SECURITY BLOCK: Required execution resource inconsistency: {}",
+            error,
+        );
+
+        std::process::exit(1);
+    }
+
+    // 根据通过预检的挂载规格，完成次级资源执行参数投影。
+    crate::execution_path_planning::project_secondary_resource_arguments_into_sandbox(
+        &sandbox_context_representing_runtime_environment,
+        &mut target_specification_representing_validated_execution,
+        &vector_of_verified_mount_specifications,
+    );
+
+
+    // 对临时运行空间进行启动前资源预警，不改变执行授权。
+    runtime_resource_diagnostics::warn_if_ephemeral_runtime_memory_pressure_is_high(
+        &primary_target_execution_plan_representing_resolved_sandbox_paths,
+    );
+
     // 12. 组装最终容器指令并执行进程替换 (Execve)
     assemble_bubblewrap_arguments_and_execute_process_replacement(
         sandbox_context_representing_runtime_environment,
         target_specification_representing_validated_execution,
+        primary_target_execution_plan_representing_resolved_sandbox_paths,
         vector_of_strings_representing_sorted_directories_to_create,
         vector_of_verified_mount_specifications,
         resolved_wine_engine,

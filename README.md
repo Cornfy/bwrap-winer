@@ -1,6 +1,6 @@
 # bwrap-winer
 
-`bwrap-winer` is a lightweight, zero-flag Unix-style sandbox proxy designed to run Windows applications via Wine inside highly isolated **Bubblewrap (`bwrap`)** containers.
+`bwrap-winer` is a lightweight, zero-flag Unix-style sandbox proxy designed to run Windows applications via Wine inside application-isolated **Bubblewrap (`bwrap`)** environments.
 
 We adhere strictly to the UNIX philosophy: *"Do one thing and do it well."*
 
@@ -8,11 +8,14 @@ We adhere strictly to the UNIX philosophy: *"Do one thing and do it well."*
 
 ## Key Features
 
-- **Zero-Flags Architecture**: No complex CLI flags. All command-line arguments passed to `bwrap-winer` after the executable are forwarded directly to the sandboxed Wine application.
+- **Zero-Flags Architecture**: Configuration is separated from execution arguments. Argument order and boundaries are preserved, with filesystem path projection applied to discovered physical resources.
 - **Dynamic Configuration Pyramid**: Resolves configurations hierarchically:
   `Environment Variables -> Local Sandbox Meta (TOML) -> User Config (TOML) -> Global Config (TOML) -> Defaults`.
 - **Custom Engine Auto-Mounting**: Specify a Wine executable path or command name via `WINER_WINE_PATH`. Recognized independent runners are mounted read-only with automatic library path discovery. Unrecognized layouts receive an executable-only mount, with additional dependencies configurable through `WINER_RO_BIND`.
-- **Shared Path Exclusion**: Restricts automatic mounting of designated shared directories (e.g., `/usr`, `/opt`, `/mnt`, `$HOME`) to reduce unintended host filesystem exposure.
+- **Shared Path Exclusion**: Restricts automatic directory penetration into protected host paths to reduce unintended filesystem exposure.
+- **Ephemeral Execution by Default**: External primary executables are mounted individually as read-only files into a writable temporary runtime directory.
+- **Persistent Application State**: Each sandbox maintains its own persistent virtual HOME and default Wine prefix independently of temporary execution files.
+- **Mount Consistency Validation**: Validates required execution resources against the final planned mount layout before launching Wine.
 - **Process Lifecycle Binding**: Uses Bubblewrap `--die-with-parent` to couple the sandbox lifecycle to its parent process.
 - **Target Validation**: Rejects native Linux ELF binaries when supplied as physical application targets, while preserving Wine engine and multicall execution.
 
@@ -36,7 +39,16 @@ We adhere strictly to the UNIX philosophy: *"Do one thing and do it well."*
 
 ## Configuration Variables & Environment Keys
 
-All keys can be declared either as host environment variables or as key-value pairs inside standard configuration TOML files.
+Configuration files use a custom flat, TOML-like key-value format rather
+than a complete TOML parser.
+
+`WINER_*` variables and `WINEPREFIX` can override configuration through the
+host environment. Other configured keys are injected into the sandbox
+environment and may override inherited environment values.
+
+`WINER_DATA_ROOT` and `WINER_ID` are resolved during early sandbox selection,
+before sandbox-specific configuration layers are loaded. Set these selection
+parameters through the host environment or global configuration.
 
 | Variable Name | Default | Description |
 |---|---|---|
@@ -51,7 +63,7 @@ All keys can be declared either as host environment variables or as key-value pa
 | `WINER_IPC` | `1` | IPC namespace sharing: '1' (shared, default) or '0' (isolated with performance warning). |
 | `WINER_DEV` | `1` | Input hardware pass-through: '1' (full /dev bind, default) or '0' (DRI & NVIDIA only). |
 | `WINER_DESKTOP` | Empty | Virtual desktop resolution wrapper (e.g., '1920x1080', '1280x720', default: disabled). |
-| `WINER_PENETRATE` | `1` | File mounting penetration depth: '0' (file-only), '1' (parent, default), or 'n' (n-th parent). |
+| `WINER_PENETRATE` | `0` | Automatic filesystem penetration depth: '0' (file-only, ephemeral execution for external primary targets), '1' (parent), or 'n' (up to n parent levels, subject to safety restrictions). Invalid values fall back to '0'. |
 | `WINER_GAMEMODE` | `0` | GameMode high-performance wrapping: '1' (enable gamemoderun) or '0' (disabled, default). |
 | `WINER_BIND` | Empty | Comma-separated read-write paths to mount (e.g., `/host_dir:/sandbox_dir`). |
 | `WINER_RO_BIND` | Empty | Comma-separated read-only paths to mount (e.g., `/host_dir:/sandbox_dir`). |
@@ -101,6 +113,162 @@ define the execution chain explicitly.
 
 ---
 
+## Filesystem Isolation and Execution Model
+
+### Default Ephemeral Execution
+
+When the effective value of `WINER_PENETRATE` is `0`, an external physical
+primary executable is mounted as a read-only file under:
+
+    /tmp/bwrap-winer/runtime/
+
+The runtime directory becomes the application's working directory and is
+writable. The executable itself is not copied or made writable.
+
+This provides the following behavior:
+
+- The executable's original host directory is not automatically exposed.
+- Neighboring files are not automatically mounted.
+- Files created in the temporary runtime directory are not persistent.
+- The virtual HOME and default Wine prefix remain persistent.
+- Automatic sandbox identity continues to use the original target identity,
+  rather than the temporary execution path.
+
+Programs already located inside the persistent sandbox HOME retain their
+persistent filesystem projection instead of being relocated.
+
+Virtual Wine commands and Wine multicall tools do not require physical
+primary executable relocation.
+
+Temporary runtime files disappear when the sandbox's temporary filesystem
+is destroyed.
+
+### Applications Requiring Their Original Directory
+
+Some applications require adjacent DLLs, configuration files, game assets,
+or writable installation directories. Self-updating applications may also
+require write access to their own executable.
+
+For applications that require access to their original directory, explicitly
+authorize directory penetration:
+
+    WINER_PENETRATE=1 bwrap-winer /path/to/game/game.exe
+
+A positive penetration depth allows automatic read-write mounting of up to
+the specified number of parent directory levels, subject to protected-path
+restrictions.
+
+Alternatively, use explicit read-only or read-write mounts to expose only
+the required resources, or install the application inside its persistent
+sandbox HOME.
+
+Existing configurations with an explicit positive penetration depth retain
+their configured behavior. Existing configuration files are not automatically
+rewritten when defaults change.
+
+### Secondary Resource Arguments
+
+The first execution entry remains the primary target. Subsequent arguments
+are never promoted to primary targets.
+
+Explicit Unix-style paths in launcher prefix arguments and remaining
+execution arguments may be recognized as existing physical resource files.
+
+For example:
+
+    bwrap-winer installer.exe /path/to/package.msi
+    bwrap-winer patcher.exe ./resources/game.exe
+
+Bare filenames in secondary arguments are not automatically resolved through
+PATH or the current directory. Windows-style paths and ordinary non-resource
+arguments remain application arguments.
+
+Discovered resources are subject to the effective penetration policy:
+
+- Zero penetration grants automatic read-only file access.
+- Positive penetration may grant read-write directory access.
+- Resources inside the persistent sandbox HOME use its existing mapping.
+
+Discovered resource arguments may be rewritten to their effective sandbox
+paths. Argument ordering, argument boundaries, and repeated occurrences
+are preserved.
+
+If a discovered resource cannot be consistently mapped to its original host
+source under the final planned mount layout, execution is rejected rather
+than silently passing an incorrect resource path to Wine.
+
+### Explicit Mount Authorization
+
+Use WINER_BIND for read-write access and WINER_RO_BIND for read-only access.
+
+Both support comma-separated entries:
+
+    /host/path
+    /host/path:/container/path
+
+Container destinations are normalized without resolving them through host
+filesystem symlinks. Parent-directory traversal components are rejected.
+
+Explicit mounts targeting the same destination must agree on their host
+source and access mode. Conflicting authorizations are rejected.
+
+Nested explicit mounts are ordered so that ancestor mounts precede their
+descendant mounts. A read-only parent with an explicitly authorized writable
+child is therefore supported.
+
+Explicit mounts can take precedence over overlapping optional host runtime
+integration mounts.
+
+The ephemeral runtime directory is reserved while ephemeral primary
+execution is active. Other mounts cannot replace or overlap that reserved
+execution area.
+
+Required execution resources, including the primary executable, Wine engine,
+recognized runner directory, and Wine prefix, are checked against the final
+planned mount layout. Inconsistent mappings are rejected before execution.
+
+These checks validate the planned filesystem mapping. They are not a
+complete simulation of kernel path resolution or a guarantee against
+concurrent host filesystem changes.
+
+### Temporary Storage and Resource Limits
+
+The ephemeral runtime uses the sandbox's temporary filesystem.
+
+Its capacity is finite and depends on the host and kernel environment.
+Large temporary writes may fail, and severe memory pressure may terminate
+processes.
+
+Before ephemeral execution, bwrap-winer checks Linux MemAvailable and
+emits a warning when available host memory is below 512 MiB.
+
+This is a non-blocking diagnostic, not a measurement of the sandbox's
+available tmpfs capacity. It does not automatically resize temporary
+storage, migrate files to disk, or prevent execution.
+
+### Security Boundary
+
+bwrap-winer is designed for host-native application isolation, persistent
+state separation, and controlled filesystem exposure.
+
+It intentionally reuses host runtime capabilities instead of providing a
+complete independent operating system environment.
+
+The default configuration shares network, PID and IPC namespaces and
+provides broad device access. Display, audio, session services, host system
+directories, and explicitly authorized resources may also be accessible.
+
+Read-only mounts restrict writes through those mappings, but do not prevent
+reading exposed information.
+
+Wine runner recognition is a structural heuristic. Filesystem planning
+checks do not constitute a complete security audit.
+
+Do not treat the default configuration as a hardened environment for
+executing arbitrary malicious software.
+
+---
+
 ## Quick Start
 
 ### 1. Basic Usage
@@ -125,8 +293,8 @@ Use `WINER_RO_BIND` to expose additional dependencies when necessary.
 Runner recognition is a structural heuristic, not a security certification.
 Only use runners and explicitly shared directories that you trust.
 
-### 3. Or you can run like this:
-`bwrap-winer` will not alter the original behavior of `wine`
+### 3. Explicit Sandbox Configuration
+Combine explicit sandbox selection, Wine engine selection, and filesystem permissions:
 ```bash
 WINER_ID=test \
       WINER_WINE_PATH="/home/user/runners/wine-version/bin/wine" \
@@ -147,7 +315,11 @@ bwrap-winer --list
 
 ## 🛠️ Build Guide
 
-This project can be built either for local development/testing or cross-compiled into multi-architecture, statically-linked binaries with zero external runtime dependencies.
+This project has no third-party Rust crate dependencies. It can be built
+natively or cross-compiled into statically linked distribution binaries.
+
+Execution still requires Bubblewrap, a compatible Wine engine, and the
+necessary host runtime facilities.
 
 ### Prerequisites
 * **Rust Toolchain**: Install via `rustup` (standard stable channel is recommended).

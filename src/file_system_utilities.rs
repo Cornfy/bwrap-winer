@@ -99,6 +99,107 @@ pub fn fs_absolute_path_secure(path_slice_to_be_secured: &Path) -> PathBuf {
     }
 }
 
+
+/// 独立规范化容器命名空间中的绝对目的路径。
+/// 不查询宿主文件系统，不解析宿主符号链接。
+/// 拒绝父级回溯，避免容器路径解析与授权检查产生歧义。
+pub fn normalize_absolute_container_mount_destination(
+    path_slice_representing_container_mount_destination: &Path,
+) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+
+    if !path_slice_representing_container_mount_destination.is_absolute() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "Container mount destination must be absolute",
+        ));
+    }
+
+    let mut path_buf_representing_normalized_container_destination =
+        PathBuf::from("/");
+
+    for component_representing_container_path in
+        path_slice_representing_container_mount_destination.components()
+    {
+        match component_representing_container_path {
+            Component::RootDir | Component::CurDir => {}
+
+            Component::Normal(component_name) => {
+                path_buf_representing_normalized_container_destination
+                    .push(component_name);
+            }
+
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "Container mount destination contains a prohibited path component",
+                ));
+            }
+        }
+    }
+
+    Ok(path_buf_representing_normalized_container_destination)
+}
+
+/// 将用户声明的容器目的路径转换为绝对路径并执行词法规范化。
+/// 相对路径仍以宿主启动工作目录为基准，但不进行物理规范化。
+pub fn resolve_container_mount_destination_without_host_canonicalization(
+    path_slice_representing_raw_container_mount_destination: &Path,
+) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+
+    if path_slice_representing_raw_container_mount_destination
+        .as_os_str()
+        .is_empty()
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "Container mount destination cannot be empty",
+        ));
+    }
+
+    let mut path_buf_representing_expanded_container_destination =
+        path_slice_representing_raw_container_mount_destination.to_path_buf();
+
+    if path_slice_representing_raw_container_mount_destination.starts_with("~") {
+        let os_string_representing_home_directory =
+            std::env::var_os("HOME").ok_or_else(|| {
+                Error::new(
+                    ErrorKind::NotFound,
+                    "HOME is unavailable for container destination expansion",
+                )
+            })?;
+
+        let path_buf_representing_home_directory =
+            PathBuf::from(os_string_representing_home_directory);
+
+        let path_slice_representing_relative_home_subpath =
+            path_slice_representing_raw_container_mount_destination
+                .strip_prefix("~")
+                .map_err(|_| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        "Invalid container destination home expansion",
+                    )
+                })?;
+
+        path_buf_representing_expanded_container_destination =
+            path_buf_representing_home_directory
+                .join(path_slice_representing_relative_home_subpath);
+    }
+
+    if !path_buf_representing_expanded_container_destination.is_absolute() {
+        path_buf_representing_expanded_container_destination =
+            std::env::current_dir()?
+                .join(path_buf_representing_expanded_container_destination);
+    }
+
+    normalize_absolute_container_mount_destination(
+        &path_buf_representing_expanded_container_destination,
+    )
+}
+
 /// 安全读取文件头部魔数，判定是否为原生 Linux ELF 二进制文件。
 pub fn check_if_file_is_linux_native_elf(path_slice_representing_physical_file: &Path) -> bool {
     if let Ok(mut file_representing_target_executable) = std::fs::File::open(path_slice_representing_physical_file) {
@@ -116,33 +217,103 @@ pub fn check_if_file_is_linux_native_elf(path_slice_representing_physical_file: 
 
 /// 宿主家目录自愈投影：确保挂载桩存在（不错误地把文件挂载源当成文件夹创建）。
 pub fn ensure_mount_point_exists_in_sandbox_home(
-    path_to_be_mounted: &Path,
+    path_slice_representing_host_mount_source: &Path,
+    path_slice_representing_container_mount_destination: &Path,
     path_buf_representing_host_home_directory: &Path,
     path_buf_representing_sandbox_home_directory: &Path,
-) {
-    if path_to_be_mounted.starts_with(path_buf_representing_host_home_directory) {
-        if let Ok(path_slice_representing_relative_subpath) = path_to_be_mounted.strip_prefix(path_buf_representing_host_home_directory) {
-            let path_buf_representing_physical_target_mount_point = path_buf_representing_sandbox_home_directory.join(path_slice_representing_relative_subpath);
-            
-            // 如果是套接字或常规文件，仅建立其父级目录
-            if path_to_be_mounted.exists() && !path_to_be_mounted.is_dir() {
-                if let Some(path_slice_representing_parent) = path_buf_representing_physical_target_mount_point.parent() {
-                    let _ = std::fs::create_dir_all(path_slice_representing_parent);
-                }
-            } else {
-                let _ = std::fs::create_dir_all(&path_buf_representing_physical_target_mount_point);
+) -> std::io::Result<()> {
+    // 只有挂载目的地位于虚拟 HOME 内，才需要持久化挂载点自愈。
+    let Ok(path_slice_representing_relative_subpath) =
+        path_slice_representing_container_mount_destination
+            .strip_prefix(path_buf_representing_host_home_directory)
+    else {
+        return Ok(());
+    };
+
+    let path_buf_representing_physical_target_mount_point =
+        path_buf_representing_sandbox_home_directory
+            .join(path_slice_representing_relative_subpath);
+
+    // 挂载对象类型必须由宿主来源决定，而不是由容器目的地决定。
+    let boolean_flag_indicating_mount_source_is_directory =
+        std::fs::metadata(path_slice_representing_host_mount_source)?
+            .is_dir();
+
+    let path_slice_representing_directory_to_create =
+        if boolean_flag_indicating_mount_source_is_directory {
+            path_buf_representing_physical_target_mount_point.as_path()
+        } else {
+            path_buf_representing_physical_target_mount_point
+                .parent()
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Mount destination has no parent directory",
+                    )
+                })?
+        };
+
+    // 禁止通过父级回溯或符号链接在持久化 HOME 之外创建目录。
+    let path_slice_representing_relative_directory =
+        path_slice_representing_directory_to_create
+            .strip_prefix(path_buf_representing_sandbox_home_directory)
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Mount point escapes sandbox home",
+                )
+            })?;
+
+    let mut path_buf_representing_current_directory =
+        std::fs::canonicalize(path_buf_representing_sandbox_home_directory)?;
+
+    for component_representing_relative_directory in
+        path_slice_representing_relative_directory.components()
+    {
+        match component_representing_relative_directory {
+            std::path::Component::Normal(directory_name) => {
+                path_buf_representing_current_directory.push(directory_name);
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid mount point path component",
+                ));
             }
         }
+
+        match std::fs::symlink_metadata(
+            &path_buf_representing_current_directory,
+        ) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Mount point contains a symlink or non-directory entry",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(
+                    &path_buf_representing_current_directory,
+                )?;
+            }
+            Err(error) => return Err(error),
+        }
     }
+
+    Ok(())
 }
 
 /// 路径自愈算法核心：解析出容器内目标挂载路径的所有非系统保留级父目录，用于 --dir 构建。
-pub fn get_unique_non_system_parent_paths(container_path: &Path) -> Vec<String> {
+pub fn get_unique_non_system_parent_paths(
+    container_path: &Path,
+    boolean_flag_indicating_mount_source_is_directory: bool,
+) -> Vec<String> {
     let mut vector_of_strings_representing_parent_paths = Vec::new();
     
     // 判定如果是物理套接字或文件，起始分析层级需跳过自身，进入其 parent 目录
-    let boolean_flag_indicating_is_directory = container_path.exists() && container_path.is_dir();
-    let mut path_buf_representing_current_parent = if !boolean_flag_indicating_is_directory {
+
+    let mut path_buf_representing_current_parent = if !boolean_flag_indicating_mount_source_is_directory {
         match container_path.parent() {
             Some(parent) => parent.to_path_buf(),
             None => return vector_of_strings_representing_parent_paths,
@@ -204,5 +375,304 @@ pub fn resolve_wine_runner_root_directory_from_binary_path(
     } else {
         // 退化至极简扁平打包布局
         Some(path_slice_representing_binary_directory.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod mount_point_preparation_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture {
+        root: PathBuf,
+        host_home: PathBuf,
+        sandbox_home: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = loop {
+                let candidate = std::env::temp_dir().join(format!(
+                    "bwrap-winer-mount-test-{}-{}",
+                    std::process::id(),
+                    NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed),
+                ));
+
+                match fs::create_dir(&candidate) {
+                    Ok(()) => break candidate,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("{}", error),
+                }
+            };
+
+            let host_home = root.join("host_home");
+            let sandbox_home = root.join("sandbox_home");
+
+            fs::create_dir(&host_home).unwrap();
+            fs::create_dir(&sandbox_home).unwrap();
+
+            Self {
+                root,
+                host_home,
+                sandbox_home,
+            }
+        }
+
+        fn prepare(
+            &self,
+            source: &Path,
+            destination: &Path,
+        ) -> std::io::Result<()> {
+            ensure_mount_point_exists_in_sandbox_home(
+                source,
+                destination,
+                &self.host_home,
+                &self.sandbox_home,
+            )
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn relocated_executable_does_not_pollute_persistent_home() {
+        let fixture = Fixture::new();
+
+        let source = fixture.host_home.join("Downloads/setup.exe");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"test executable").unwrap();
+
+        fixture.prepare(
+            &source,
+            Path::new("/tmp/bwrap-winer/runtime/setup.exe"),
+        ).unwrap();
+
+        assert_eq!(
+            fs::read_dir(&fixture.sandbox_home).unwrap().count(),
+            0,
+        );
+    }
+
+    #[test]
+    fn file_mount_creates_destination_parent_only() {
+        let fixture = Fixture::new();
+
+        let source = fixture.root.join("source.exe");
+        fs::write(&source, b"test executable").unwrap();
+
+        let destination = fixture.host_home.join("Applications/game.exe");
+
+        fixture.prepare(&source, &destination).unwrap();
+
+        assert!(fixture.sandbox_home.join("Applications").is_dir());
+        assert!(!fixture.sandbox_home.join("Applications/game.exe").exists());
+    }
+
+    #[test]
+    fn directory_mount_creates_destination_directory() {
+        let fixture = Fixture::new();
+
+        let source = fixture.root.join("source_directory");
+        fs::create_dir(&source).unwrap();
+
+        let destination = fixture.host_home.join("Applications/Game");
+
+        fixture.prepare(&source, &destination).unwrap();
+
+        assert!(fixture.sandbox_home.join("Applications/Game").is_dir());
+    }
+
+    #[test]
+    fn original_path_file_mount_preserves_existing_behavior() {
+        let fixture = Fixture::new();
+
+        let source = fixture.host_home.join("Downloads/game.exe");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"test executable").unwrap();
+
+        fixture.prepare(&source, &source).unwrap();
+
+        assert!(fixture.sandbox_home.join("Downloads").is_dir());
+        assert!(!fixture.sandbox_home.join("Downloads/game.exe").exists());
+    }
+
+    #[test]
+    fn mount_point_preparation_rejects_symlink_directory() {
+        let fixture = Fixture::new();
+
+        let outside_directory = fixture.root.join("outside");
+        fs::create_dir(&outside_directory).unwrap();
+
+        symlink(
+            &outside_directory,
+            fixture.sandbox_home.join("redirect"),
+        ).unwrap();
+
+        let source = fixture.root.join("source.exe");
+        fs::write(&source, b"test executable").unwrap();
+
+        let destination =
+            fixture.host_home.join("redirect/unwanted/game.exe");
+
+        assert!(fixture.prepare(&source, &destination).is_err());
+        assert!(!outside_directory.join("unwanted").exists());
+    }
+
+    #[test]
+    fn mount_point_preparation_rejects_parent_traversal() {
+        let fixture = Fixture::new();
+
+        let source = fixture.root.join("source.exe");
+        fs::write(&source, b"test executable").unwrap();
+
+        let destination =
+            fixture.host_home.join("../unwanted/game.exe");
+
+        assert!(fixture.prepare(&source, &destination).is_err());
+        assert!(!fixture.root.join("unwanted").exists());
+    }
+
+    #[test]
+    fn relocated_file_collects_only_destination_parent_directories() {
+        assert_eq!(
+            get_unique_non_system_parent_paths(
+                Path::new("/tmp/bwrap-winer/runtime/setup.exe"),
+                false,
+            ),
+            vec![
+                String::from("/tmp/bwrap-winer"),
+                String::from("/tmp/bwrap-winer/runtime"),
+            ],
+        );
+    }
+
+    #[test]
+    fn relocated_directory_includes_destination_itself() {
+        assert_eq!(
+            get_unique_non_system_parent_paths(
+                Path::new("/tmp/bwrap-winer/runtime/resources"),
+                true,
+            ),
+            vec![
+                String::from("/tmp/bwrap-winer"),
+                String::from("/tmp/bwrap-winer/runtime"),
+                String::from("/tmp/bwrap-winer/runtime/resources"),
+            ],
+        );
+    }
+}
+
+#[cfg(test)]
+mod container_mount_destination_normalization_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_normal_absolute_destination() {
+        assert_eq!(
+            normalize_absolute_container_mount_destination(
+                Path::new("/mnt/application/data.bin"),
+            ).unwrap(),
+            PathBuf::from("/mnt/application/data.bin"),
+        );
+    }
+
+    #[test]
+    fn removes_repeated_separators_and_current_directory_components() {
+        assert_eq!(
+            normalize_absolute_container_mount_destination(
+                Path::new("/tmp//bwrap-winer/./runtime///data.bin"),
+            ).unwrap(),
+            PathBuf::from("/tmp/bwrap-winer/runtime/data.bin"),
+        );
+    }
+
+    #[test]
+    fn rejects_parent_directory_traversal() {
+        assert!(
+            normalize_absolute_container_mount_destination(
+                Path::new("/tmp/other/../bwrap-winer/runtime"),
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_traversal_above_root() {
+        assert!(
+            normalize_absolute_container_mount_destination(
+                Path::new("/../tmp"),
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_relative_path_at_absolute_normalization_boundary() {
+        assert!(
+            normalize_absolute_container_mount_destination(
+                Path::new("tmp/application"),
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn preserves_root_for_subsequent_authorization_checks() {
+        assert_eq!(
+            normalize_absolute_container_mount_destination(
+                Path::new("/"),
+            ).unwrap(),
+            PathBuf::from("/"),
+        );
+    }
+
+    #[test]
+    fn accepts_nonexistent_container_destination() {
+        assert_eq!(
+            resolve_container_mount_destination_without_host_canonicalization(
+                Path::new("/winer-nonexistent-test-directory/data.bin"),
+            ).unwrap(),
+            PathBuf::from("/winer-nonexistent-test-directory/data.bin"),
+        );
+    }
+
+    #[test]
+    fn resolves_relative_destination_against_launch_directory() {
+        assert_eq!(
+            resolve_container_mount_destination_without_host_canonicalization(
+                Path::new("./winer-test-destination"),
+            ).unwrap(),
+            std::env::current_dir()
+                .unwrap()
+                .join("winer-test-destination"),
+        );
+    }
+
+    #[test]
+    fn rejects_empty_destination() {
+        assert!(
+            resolve_container_mount_destination_without_host_canonicalization(
+                Path::new(""),
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn does_not_resolve_host_symbolic_links() {
+        assert_eq!(
+            resolve_container_mount_destination_without_host_canonicalization(
+                Path::new("/proc/self/exe"),
+            ).unwrap(),
+            PathBuf::from("/proc/self/exe"),
+        );
     }
 }

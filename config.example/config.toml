@@ -2,13 +2,15 @@
 # 🛠️ bwrap-winer - Master Reference Configuration Template
 # =====================================================================
 # Notes:
-# 1. This file follows the flat TOML specification (KEY = "VALUE").
-# 2. Both '#' and ';' are supported for full-line and trailing comments.
-# 3. Any key-value pair NOT starting with "WINER_" will be automatically
-#    injected into the sandbox environment as an environment variable.
+# 1. This file uses a custom flat, TOML-like format (KEY = "VALUE").
+#    Full TOML syntax is not supported.
+# 2. Both '#' and ';' are supported as comment markers.
+#    Avoid these characters inside values, even when quoted.
+# 3. Configured keys not starting with "WINER_" are injected into
+#    the sandbox environment.
 #
-# ⚠️ WARNING: Content inside quotes is treated as a literal string.
-#    Shell expansions like '$HOME' are NOT supported.
+# WARNING: Shell expansion and shell-style argument parsing are not supported.
+#    Expressions such as '$HOME' are not expanded.
 #
 # 💡 NOTE: Leading '~' or '~/' is automatically expanded to your $HOME directory.
 
@@ -68,13 +70,13 @@ WINER_GAMEMODE = "0"
 # Defaults to a short hash computed from the EXE path or WINEPREFIX.
 ; WINER_ID = "my_custom_sandbox_id"
 
-# Custom launcher prefix command chain (e.g., '~/patch/patcher.exe').
+# Configured launcher prefix commands, split on whitespace.
 ; WINER_EXE_PRE = "~/patch/patcher.exe"
 
-# Absolute host path to the target Windows executable file.
+# Configured execution entry: physical path or virtual Wine command.
 ; WINER_EXE_PATH = "/path/to/your/application.exe"
 
-# Command-line arguments passed to the target Windows executable.
+# Configured execution arguments, split on whitespace.
 ; WINER_EXE_ARGS = "-nofbo -high -windowed"
 # --------------------------------------------------------------------
 
@@ -85,17 +87,22 @@ WINER_GAMEMODE = "0"
 #   2. Redirect Mode: Colon-separated (e.g., "/host_dir:/container_dir"). Maps to a different location.
 ; WINER_BIND = "/home/user/Downloads,/mnt/data/Mods:/home/user/Mods"
 
-# Read-Only Bind Mounts: High security, prevents sandbox modifications (comma-separated, same syntax).
+# Read-Only Bind Mounts: Restrict writes through the specified mappings.
 # Recognized independent Wine runners are automatically mounted read-only.
 # Additional dependencies of unrecognized or nonstandard runner layouts
 # can be explicitly exposed here.
 ; WINER_RO_BIND = ""
 
-# Directory Penetration Depth:
-# "0" - Mounts only the target EXE file itself as read-only.
-# "1" - Mounts the parent directory of the EXE, allowing resource read/write (default).
-# "n" - Penetrates and mounts 'n' levels of parent directories.
-WINER_PENETRATE = "1"
+# Automatic Filesystem Penetration Depth:
+# "0" - Default. Relocates an external primary executable into an
+#       ephemeral runtime directory using a read-only file mount.
+#       Discovered external secondary resources receive read-only file mounts.
+#       Programs already inside the persistent sandbox HOME retain their paths.
+# "1" - Allows automatic read-write mounting of the immediate parent directory.
+# "n" - Allows up to 'n' levels of parent directory mounting.
+# Protected directories are never automatically exposed by directory penetration.
+# Invalid values fall back to "0".
+WINER_PENETRATE = "0"
 
 
 # =====================================================================
