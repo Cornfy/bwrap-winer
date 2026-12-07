@@ -329,36 +329,63 @@ fn scan_and_collect_physical_entities_and_prefixes(
     collection
 }
 
-/// 子步骤 3.2：安全地将 WINER_DESKTOP 插入到前缀指令链的最前端
-fn inject_virtual_desktop_prefix_if_configured_and_safe(
-    scanned_collection: &mut IntermediateScannedArgumentsCollection,
-    sandbox_context_representing_runtime_environment: &SandboxContext,
-) {
-    let string_representing_desktop_resolution = sandbox_context_representing_runtime_environment
-        .configuration_pyramid_representing_all_layers
-        .resolve_configuration_value("WINER_DESKTOP", "");
+/// 判断指令是否已经声明 Explorer 或虚拟桌面。
+fn is_virtual_desktop_command(argument: &str) -> bool {
+    let lowercase = argument.to_ascii_lowercase();
 
-    if !string_representing_desktop_resolution.is_empty() {
-        let boolean_flag_already_contains_explorer_prefix = scanned_collection.vector_of_strings_representing_launcher_prefix_commands
-            .iter()
-            .any(|string_representing_arg| {
-                let string_representing_arg_lowercase = string_representing_arg.to_lowercase();
-                string_representing_arg_lowercase == "explorer" 
-                || string_representing_arg_lowercase == "explorer.exe"
-                || string_representing_arg_lowercase.starts_with("/desktop=")
-                || string_representing_arg_lowercase.starts_with("-desktop=")
-            });
-
-        if !boolean_flag_already_contains_explorer_prefix {
-            let string_representing_desktop_argument = format!("/desktop=sandbox,{}", string_representing_desktop_resolution);
-            // 必须插入到最前端，确保虚拟桌面包裹一切后续工具 (如补丁注入器)
-            scanned_collection.vector_of_strings_representing_launcher_prefix_commands.insert(0, string_representing_desktop_argument);
-            scanned_collection.vector_of_strings_representing_launcher_prefix_commands.insert(0, String::from("explorer"));
-        }
-    }
+    lowercase == "explorer"
+        || lowercase == "explorer.exe"
+        || lowercase.starts_with("/desktop=")
+        || lowercase.starts_with("-desktop=")
 }
 
-/// 子步骤 3.3：执行 VFS 解引用比对，决算出最终的强类型 TargetCategory 意图分类
+/// 在目标分类完成后注入虚拟桌面前缀。
+fn inject_virtual_desktop_prefix_if_configured_and_safe(
+    target: &mut TargetSpecification,
+    desktop_resolution: &str,
+) {
+    if desktop_resolution.is_empty() {
+        return;
+    }
+
+    let prefix_already_contains_desktop = target
+        .vector_of_strings_representing_launcher_prefix_commands
+        .iter()
+        .any(|argument| is_virtual_desktop_command(argument));
+
+    let target_is_explorer = match
+        &target.target_category_enum_representing_execution_type
+    {
+        TargetCategory::VirtualWineCommand {
+            string_representing_command_name,
+        } => is_virtual_desktop_command(
+            string_representing_command_name,
+        ),
+
+        TargetCategory::WineMulticallTool {
+            string_representing_subcommand_name,
+        } => is_virtual_desktop_command(
+            string_representing_subcommand_name,
+        ),
+
+        _ => false,
+    };
+
+    if prefix_already_contains_desktop || target_is_explorer {
+        return;
+    }
+
+    let desktop_argument =
+        format!("/desktop=sandbox,{}", desktop_resolution);
+
+    target.vector_of_strings_representing_launcher_prefix_commands
+        .insert(0, desktop_argument);
+
+    target.vector_of_strings_representing_launcher_prefix_commands
+        .insert(0, String::from("explorer"));
+}
+
+/// 目标分类：执行 VFS 解引用比对，决算出最终的强类型 TargetCategory 意图分类
 /// 架构回归纯粹：由于探针已经具备引擎优先视野，这里直接恢复最纯粹的原版解引用对比！
 fn disambiguate_target_intent_and_build_specification(
     mut scanned_collection: IntermediateScannedArgumentsCollection,
@@ -400,27 +427,52 @@ fn disambiguate_target_intent_and_build_specification(
             }
         }
     } else {
-        // 分支 4: 扫描全过程均未发现物理文件
-        // 原第一参数成为 Virtual Command，其余参数全部移入 remaining args
-        if !scanned_collection.vector_of_strings_representing_launcher_prefix_commands.is_empty() {
-            let string_representing_virtual_command = scanned_collection.vector_of_strings_representing_launcher_prefix_commands.remove(0);
-            scanned_collection.option_representing_primary_target_raw_input = Some(string_representing_virtual_command.clone());
-            
-            // 将剩余的所有伪前缀倒推回目标参数列表中
-            let mut vector_of_strings_representing_new_remaining_args = scanned_collection.vector_of_strings_representing_launcher_prefix_commands.clone();
-            vector_of_strings_representing_new_remaining_args.append(&mut scanned_collection.vector_of_strings_representing_remaining_cli_arguments);
-            scanned_collection.vector_of_strings_representing_remaining_cli_arguments = vector_of_strings_representing_new_remaining_args;
-            
-            // 清空前缀链
-            scanned_collection.vector_of_strings_representing_launcher_prefix_commands.clear();
-            
-            target_category_enum_representing_execution_type = TargetCategory::VirtualWineCommand {
-                string_representing_command_name: string_representing_virtual_command,
-            };
+        // 分支 4: 未发现物理主目标，结算虚拟 Wine 命令。
+        let virtual_command = if let Some(explicit_target) =
+            scanned_collection.option_representing_primary_target_raw_input.clone()
+        {
+            // Mode B: 配置已经明确指定主目标。
+            // 保留独立的前缀链和目标参数，不执行 CLI 回退。
+            explicit_target
+        } else if !scanned_collection
+            .vector_of_strings_representing_launcher_prefix_commands
+            .is_empty()
+        {
+            // Mode A: 未发现任何物理主目标。
+            // 原始首个 CLI 参数作为虚拟命令，其余参数恢复为目标参数。
+            let command = scanned_collection
+                .vector_of_strings_representing_launcher_prefix_commands
+                .remove(0);
+
+            let mut remaining_args = std::mem::take(
+                &mut scanned_collection
+                    .vector_of_strings_representing_launcher_prefix_commands,
+            );
+
+            remaining_args.append(
+                &mut scanned_collection
+                    .vector_of_strings_representing_remaining_cli_arguments,
+            );
+
+            scanned_collection
+                .vector_of_strings_representing_remaining_cli_arguments =
+                remaining_args;
+
+            scanned_collection.option_representing_primary_target_raw_input =
+                Some(command.clone());
+
+            command
         } else {
-            eprintln!("[bwrap-winer] CRITICAL ERROR: Execution pipeline failed to establish any target command.");
+            eprintln!(
+                "[bwrap-winer] CRITICAL ERROR: Execution pipeline failed to establish any target command."
+            );
             std::process::exit(1);
-        }
+        };
+
+        target_category_enum_representing_execution_type =
+            TargetCategory::VirtualWineCommand {
+                string_representing_command_name: virtual_command,
+            };
     }
 
     TargetSpecification {
@@ -577,23 +629,29 @@ pub fn resolve_target_executable_and_validate_via_multi_arg_scanner(
         path_buf_representing_secured_engine_path.parent();
 
     // 步骤 1：扫描 (已融入 CLI 覆盖 vs TOML 默认的严格互斥)
-    let mut scanned_collection = scan_and_collect_physical_entities_and_prefixes(
+    let scanned_collection = scan_and_collect_physical_entities_and_prefixes(
         vector_of_strings_representing_raw_target_and_arguments,
         sandbox_context_representing_runtime_environment,
         option_representing_active_engine_bin_dir,
     );
 
-    // 步骤 2：虚拟桌面安全注入 (确保排在前缀最前列)
-    inject_virtual_desktop_prefix_if_configured_and_safe(
-        &mut scanned_collection,
-        sandbox_context_representing_runtime_environment,
-    );
-
-    // 步骤 3：结算并返回最终实体
-    disambiguate_target_intent_and_build_specification(
+    // 步骤 2：完成目标分类，明确主目标与参数边界。
+    let mut target = disambiguate_target_intent_and_build_specification(
         scanned_collection,
         path_buf_representing_secured_engine_path,
-    )
+    );
+
+    // 步骤 3：仅对已结算的目标实体注入虚拟桌面前缀。
+    let desktop_resolution = sandbox_context_representing_runtime_environment
+        .configuration_pyramid_representing_all_layers
+        .resolve_configuration_value("WINER_DESKTOP", "");
+
+    inject_virtual_desktop_prefix_if_configured_and_safe(
+        &mut target,
+        &desktop_resolution,
+    );
+
+    target
 }
 
 // ==========================================
@@ -1140,6 +1198,326 @@ mod engine_access_policy_tests {
         assert_eq!(
             f.policy(&wine),
             WineEngineAccessPolicy::ExecutableOnly,
+        );
+    }
+}
+
+#[cfg(test)]
+mod target_classification_tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    fn virtual_scan(
+        explicit_target: Option<&str>,
+        prefixes: &[&str],
+        arguments: &[&str],
+    ) -> IntermediateScannedArgumentsCollection {
+        IntermediateScannedArgumentsCollection {
+            option_representing_primary_target_raw_input:
+                explicit_target.map(String::from),
+            option_representing_absolute_path_to_primary_target_executable:
+                None,
+            vector_of_strings_representing_launcher_prefix_commands:
+                strings(prefixes),
+            vector_of_path_bufs_representing_secondary_penetration_mount_sources:
+                Vec::new(),
+            vector_of_strings_representing_remaining_cli_arguments:
+                strings(arguments),
+            boolean_flag_indicating_primary_target_found: false,
+        }
+    }
+
+    fn classify(
+        scanned: IntermediateScannedArgumentsCollection,
+    ) -> TargetSpecification {
+        disambiguate_target_intent_and_build_specification(
+            scanned,
+            PathBuf::from("/unused-test-runner/bin/wine"),
+        )
+    }
+
+    fn assert_virtual_target(
+        target: &TargetSpecification,
+        command: &str,
+        prefixes: &[&str],
+        arguments: &[&str],
+    ) {
+        assert_eq!(
+            target.target_category_enum_representing_execution_type,
+            TargetCategory::VirtualWineCommand {
+                string_representing_command_name: command.to_string(),
+            },
+        );
+
+        assert_eq!(
+            target.string_representing_raw_user_input_target,
+            command,
+        );
+
+        assert_eq!(
+            target.vector_of_strings_representing_launcher_prefix_commands,
+            strings(prefixes),
+        );
+
+        assert_eq!(
+            target.vector_of_strings_representing_remaining_cli_arguments,
+            strings(arguments),
+        );
+
+        assert!(
+            target
+                .option_representing_absolute_path_to_primary_target_executable
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn config_virtual_target_without_prefix() {
+        let target = classify(virtual_scan(
+            Some("cmd"),
+            &[],
+            &["/c", "echo", "OK"],
+        ));
+
+        assert_virtual_target(
+            &target,
+            "cmd",
+            &[],
+            &["/c", "echo", "OK"],
+        );
+    }
+
+    #[test]
+    fn config_virtual_target_preserves_prefix_chain() {
+        let target = classify(virtual_scan(
+            Some("ver"),
+            &["cmd", "/c"],
+            &[],
+        ));
+
+        assert_virtual_target(
+            &target,
+            "ver",
+            &["cmd", "/c"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn config_virtual_target_preserves_arguments() {
+        let target = classify(virtual_scan(
+            Some("virtual-command"),
+            &["launcher", "option"],
+            &["argument-one", "argument-two"],
+        ));
+
+        assert_virtual_target(
+            &target,
+            "virtual-command",
+            &["launcher", "option"],
+            &["argument-one", "argument-two"],
+        );
+    }
+
+    #[test]
+    fn cli_virtual_target_restores_original_arguments() {
+        let target = classify(virtual_scan(
+            None,
+            &["cmd", "/c", "echo OK"],
+            &[],
+        ));
+
+        assert_virtual_target(
+            &target,
+            "cmd",
+            &[],
+            &["/c", "echo OK"],
+        );
+    }
+
+    #[test]
+    fn cli_virtual_target_preserves_empty_and_spaced_arguments() {
+        let target = classify(virtual_scan(
+            None,
+            &["cmd", "", "argument with spaces", "--option"],
+            &[],
+        ));
+
+        assert_virtual_target(
+            &target,
+            "cmd",
+            &[],
+            &["", "argument with spaces", "--option"],
+        );
+    }
+
+    #[test]
+    fn cli_virtual_target_without_arguments() {
+        let target = classify(virtual_scan(
+            None,
+            &["cmd"],
+            &[],
+        ));
+
+        assert_virtual_target(&target, "cmd", &[], &[]);
+    }
+
+    #[test]
+    fn desktop_wraps_config_virtual_target() {
+        let mut target = classify(virtual_scan(
+            Some("cmd"),
+            &[],
+            &["/c", "exit"],
+        ));
+
+        inject_virtual_desktop_prefix_if_configured_and_safe(
+            &mut target,
+            "1280x720",
+        );
+
+        assert_virtual_target(
+            &target,
+            "cmd",
+            &["explorer", "/desktop=sandbox,1280x720"],
+            &["/c", "exit"],
+        );
+    }
+
+    #[test]
+    fn desktop_wraps_cli_virtual_target() {
+        let mut target = classify(virtual_scan(
+            None,
+            &["cmd", "/c", "exit"],
+            &[],
+        ));
+
+        inject_virtual_desktop_prefix_if_configured_and_safe(
+            &mut target,
+            "1920x1080",
+        );
+
+        assert_virtual_target(
+            &target,
+            "cmd",
+            &["explorer", "/desktop=sandbox,1920x1080"],
+            &["/c", "exit"],
+        );
+    }
+
+    #[test]
+    fn desktop_precedes_existing_launcher_prefix() {
+        let mut target = classify(virtual_scan(
+            Some("ver"),
+            &["cmd", "/c"],
+            &[],
+        ));
+
+        inject_virtual_desktop_prefix_if_configured_and_safe(
+            &mut target,
+            "1280x720",
+        );
+
+        assert_virtual_target(
+            &target,
+            "ver",
+            &[
+                "explorer",
+                "/desktop=sandbox,1280x720",
+                "cmd",
+                "/c",
+            ],
+            &[],
+        );
+    }
+
+    #[test]
+    fn disabled_desktop_preserves_target() {
+        let mut target = classify(virtual_scan(
+            Some("cmd"),
+            &[],
+            &["/c", "exit"],
+        ));
+
+        inject_virtual_desktop_prefix_if_configured_and_safe(
+            &mut target,
+            "",
+        );
+
+        assert_virtual_target(
+            &target,
+            "cmd",
+            &[],
+            &["/c", "exit"],
+        );
+    }
+
+    #[test]
+    fn existing_desktop_prefix_is_preserved() {
+        let mut target = classify(virtual_scan(
+            Some("cmd"),
+            &["explorer", "/desktop=custom,800x600"],
+            &[],
+        ));
+
+        inject_virtual_desktop_prefix_if_configured_and_safe(
+            &mut target,
+            "1280x720",
+        );
+
+        assert_virtual_target(
+            &target,
+            "cmd",
+            &["explorer", "/desktop=custom,800x600"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn explorer_target_is_not_wrapped_again() {
+        for command in ["explorer", "explorer.exe", "EXPLORER.EXE"] {
+            let mut target = classify(virtual_scan(
+                None,
+                &[command, "/desktop=custom,800x600"],
+                &[],
+            ));
+
+            inject_virtual_desktop_prefix_if_configured_and_safe(
+                &mut target,
+                "1280x720",
+            );
+
+            assert_virtual_target(
+                &target,
+                command,
+                &[],
+                &["/desktop=custom,800x600"],
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_injection_is_idempotent() {
+        let mut target = classify(virtual_scan(
+            Some("cmd"),
+            &[],
+            &[],
+        ));
+
+        for _ in 0..2 {
+            inject_virtual_desktop_prefix_if_configured_and_safe(
+                &mut target,
+                "1280x720",
+            );
+        }
+
+        assert_virtual_target(
+            &target,
+            "cmd",
+            &["explorer", "/desktop=sandbox,1280x720"],
+            &[],
         );
     }
 }
