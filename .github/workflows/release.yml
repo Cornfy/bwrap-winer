@@ -37,8 +37,17 @@ jobs:
             exit 1
           fi
 
+          # Checkout may replace an annotated tag reference with its peeled commit.
+          # Fetch the original remote tag object before validating release metadata.
+          git fetch --no-tags origin "+refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+
           if [[ "$(git cat-file -t "refs/tags/$RELEASE_TAG")" != "tag" ]]; then
             echo "ERROR: Release requires an annotated Git tag."
+            exit 1
+          fi
+
+          if [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+            echo "ERROR: Release tag does not match the checked-out commit."
             exit 1
           fi
 
