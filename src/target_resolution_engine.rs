@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use crate::core_data_structures::{TargetCategory, TargetSpecification, SandboxContext};
+use crate::core_data_structures::{TargetCategory, TargetSpecification, SandboxContext, ResolvedWineEngine};
 use crate::file_system_utilities::{
     fs_absolute_path_secure,
     check_if_file_is_linux_native_elf,
     calculate_fnv1a_64_bit_hash_of_string,
     generate_slug_from_absolute_filesystem_path,
+    resolve_wine_runner_root_directory_from_binary_path,
 };
 
 // ==========================================
@@ -151,18 +152,65 @@ fn probe_host_physical_entity(
     None
 }
 
-/// 解析 Wine 引擎二进制在宿主机上的真实绝对路径（此时无需注入 bin 目录，避免死循环）
-pub fn resolve_engine_binary_path(string_slice_representing_wine_path: &str) -> PathBuf {
-    if string_slice_representing_wine_path.contains('/')
-        || string_slice_representing_wine_path.contains('\\')
-        || string_slice_representing_wine_path.starts_with('~')
-    {
-        fs_absolute_path_secure(Path::new(string_slice_representing_wine_path))
-    } else if let Some(path_buf_found_in_path) = probe_host_physical_entity(string_slice_representing_wine_path, None) {
-        path_buf_found_in_path
-    } else {
-        fs_absolute_path_secure(Path::new(string_slice_representing_wine_path))
+/// 检查宿主物理文件是否具备基本执行条件，并返回规范化路径。
+fn probe_engine_executable(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::metadata(path).ok()?;
+
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return None;
     }
+
+    std::fs::canonicalize(path).ok()
+}
+
+/// 独立的 Wine 引擎探针，不复用 Windows 目标文件发现规则。
+fn resolve_engine_binary_path(
+    raw_entry: &str,
+    search_path: Option<&std::ffi::OsStr>,
+    current_directory: &Path,
+    home_directory: Option<&Path>,
+) -> Option<PathBuf> {
+    if raw_entry.is_empty() {
+        return None;
+    }
+
+    let entry = Path::new(raw_entry);
+
+    // 显式路径：不进行 PATH 搜寻。
+    if raw_entry.contains("/") || entry.starts_with("~") {
+        let expanded = if entry.starts_with("~") {
+            home_directory?.join(entry.strip_prefix("~").ok()?)
+        } else {
+            entry.to_path_buf()
+        };
+
+        let candidate = if expanded.is_absolute() {
+            expanded
+        } else {
+            current_directory.join(expanded)
+        };
+
+        return probe_engine_executable(&candidate);
+    }
+
+    // 裸命令：严格按照 PATH 顺序探测。
+    for directory in std::env::split_paths(search_path?) {
+        let candidate_directory = if directory.is_absolute() {
+            directory
+        } else {
+            current_directory.join(directory)
+        };
+
+        if let Some(binary_path) =
+            probe_engine_executable(&candidate_directory.join(entry))
+        {
+            return Some(binary_path);
+        }
+    }
+
+    None
 }
 
 
@@ -385,21 +433,64 @@ fn disambiguate_target_intent_and_build_specification(
     }
 }
 
+/// 统一结算 Wine 入口，后续阶段不再重复选择引擎。
+pub fn resolve_wine_engine(
+    context: &SandboxContext,
+    cli_wine_path: &Option<String>,
+) -> ResolvedWineEngine {
+    let raw_entry = cli_wine_path.clone().unwrap_or_else(|| {
+        context.configuration_pyramid_representing_all_layers
+            .resolve_configuration_value("WINER_WINE_PATH", "wine")
+    });
+
+    if raw_entry.is_empty() {
+        eprintln!("[bwrap-winer] CRITICAL ERROR: Wine entry is empty.");
+        std::process::exit(1);
+    }
+
+    let search_path = std::env::var_os("PATH");
+    let home_directory = std::env::var_os("HOME").map(PathBuf::from);
+
+    let current_directory = std::env::current_dir().unwrap_or_else(|error| {
+        eprintln!(
+            "[bwrap-winer] CRITICAL ERROR: Cannot resolve working directory: {}",
+            error
+        );
+        std::process::exit(1);
+    });
+
+    let binary_path = resolve_engine_binary_path(
+        &raw_entry,
+        search_path.as_deref(),
+        &current_directory,
+        home_directory.as_deref(),
+    ).unwrap_or_else(|| {
+        eprintln!(
+            "[bwrap-winer] CRITICAL ERROR: Wine entry {:?} was not found or is not executable.",
+            raw_entry
+        );
+        std::process::exit(1);
+    });
+
+    let runner_root =
+        resolve_wine_runner_root_directory_from_binary_path(&binary_path);
+
+    ResolvedWineEngine {
+        binary_path,
+        runner_root,
+    }
+}
+
 /// 主协调器：执行基于“双轨意图-现实对照”的零白名单解引用与分类算法。
 pub fn resolve_target_executable_and_validate_via_multi_arg_scanner(
     vector_of_strings_representing_raw_target_and_arguments: Vec<String>,
     sandbox_context_representing_runtime_environment: &SandboxContext,
-    option_representing_cli_custom_wine_path: &Option<String>,
+    resolved_wine_engine: &ResolvedWineEngine,
 ) -> TargetSpecification {
-    let string_representing_custom_wine_binary_path = if let Some(string_representing_cli_wine_path) = option_representing_cli_custom_wine_path {
-        string_representing_cli_wine_path.clone()
-    } else {
-        sandbox_context_representing_runtime_environment.configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_WINE_PATH", "wine")
-    };
-
-    // 新增：将引擎解析彻底前置，并提取其 bin 目录供探针优先使用
-    let path_buf_representing_secured_engine_path = resolve_engine_binary_path(&string_representing_custom_wine_binary_path);
-    let option_representing_active_engine_bin_dir = path_buf_representing_secured_engine_path.parent();
+    let path_buf_representing_secured_engine_path =
+        resolved_wine_engine.binary_path.clone();
+    let option_representing_active_engine_bin_dir =
+        path_buf_representing_secured_engine_path.parent();
 
     // 步骤 1：扫描 (已融入 CLI 覆盖 vs TOML 默认的严格互斥)
     let mut scanned_collection = scan_and_collect_physical_entities_and_prefixes(
@@ -419,4 +510,267 @@ pub fn resolve_target_executable_and_validate_via_multi_arg_scanner(
         scanned_collection,
         path_buf_representing_secured_engine_path,
     )
+}
+
+// ==========================================
+// Wine 引擎路径解析回归测试
+// ==========================================
+
+#[cfg(test)]
+mod engine_resolution_tests {
+    use super::*;
+    use std::fs;
+    use std::ffi::OsString;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            loop {
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let root = std::env::temp_dir().join(format!(
+                    "bwrap-winer-engine-test-{}-{}",
+                    std::process::id(),
+                    id
+                ));
+
+                match fs::create_dir(&root) {
+                    Ok(()) => return Self {
+                        root: fs::canonicalize(root).unwrap(),
+                    },
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("Cannot create fixture: {}", error),
+                }
+            }
+        }
+
+        fn file(&self, relative: &str, mode: u32) -> PathBuf {
+            let path = self.root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(
+                &path,
+                fs::Permissions::from_mode(mode),
+            ).unwrap();
+            path
+        }
+
+        fn search_path(&self, directories: &[&str]) -> OsString {
+            std::env::join_paths(
+                directories.iter().map(|directory| self.root.join(directory))
+            ).unwrap()
+        }
+
+        fn resolve(
+            &self,
+            entry: &str,
+            search_path: Option<&std::ffi::OsStr>,
+        ) -> Option<PathBuf> {
+            resolve_engine_binary_path(
+                entry,
+                search_path,
+                &self.root,
+                Some(&self.root),
+            )
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn resolves_absolute_entry() {
+        let fixture = Fixture::new();
+        let wine = fixture.file("runner/bin/wine", 0o755);
+
+        assert_eq!(
+            fixture.resolve(wine.to_str().unwrap(), None),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn resolves_relative_entry() {
+        let fixture = Fixture::new();
+        let wine = fixture.file("runner/bin/wine", 0o755);
+
+        assert_eq!(
+            fixture.resolve("./runner/bin/wine", None),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn expands_home_directory() {
+        let fixture = Fixture::new();
+        let wine = fixture.file("runner/bin/wine", 0o755);
+
+        assert_eq!(
+            fixture.resolve("~/runner/bin/wine", None),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn respects_path_order() {
+        let fixture = Fixture::new();
+        let first = fixture.file("first/wine", 0o755);
+        fixture.file("second/wine", 0o755);
+        let path = fixture.search_path(&["first", "second"]);
+
+        assert_eq!(
+            fixture.resolve("wine", Some(&path)),
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn skips_non_executable_path_candidate() {
+        let fixture = Fixture::new();
+        fixture.file("first/wine", 0o644);
+        let wine = fixture.file("second/wine", 0o755);
+        let path = fixture.search_path(&["first", "second"]);
+
+        assert_eq!(
+            fixture.resolve("wine", Some(&path)),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn skips_directory_path_candidate() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.root.join("first/wine")).unwrap();
+        let wine = fixture.file("second/wine", 0o755);
+        let path = fixture.search_path(&["first", "second"]);
+
+        assert_eq!(
+            fixture.resolve("wine", Some(&path)),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn canonicalizes_wine64_symlink() {
+        let fixture = Fixture::new();
+        let wine = fixture.file("bin/wine", 0o755);
+        symlink("wine", fixture.root.join("bin/wine64")).unwrap();
+        let path = fixture.search_path(&["bin"]);
+
+        assert_eq!(
+            fixture.resolve("wine64", Some(&path)),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn accepts_shell_entry() {
+        let fixture = Fixture::new();
+        let wine = fixture.file("bin/wine", 0o755);
+        let path = fixture.search_path(&["bin"]);
+
+        assert_eq!(
+            fixture.resolve("wine", Some(&path)),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn does_not_append_exe_extension() {
+        let fixture = Fixture::new();
+        fixture.file("bin/wine.exe", 0o755);
+        let path = fixture.search_path(&["bin"]);
+
+        assert_eq!(fixture.resolve("wine", Some(&path)), None);
+    }
+
+    #[test]
+    fn does_not_fallback_to_current_directory() {
+        let fixture = Fixture::new();
+        fixture.file("wine", 0o755);
+        let path = fixture.search_path(&["bin"]);
+
+        assert_eq!(fixture.resolve("wine", Some(&path)), None);
+        assert_eq!(fixture.resolve("wine", None), None);
+    }
+
+    #[test]
+    fn respects_explicit_current_directory_in_path() {
+        let fixture = Fixture::new();
+        let wine = fixture.file("wine", 0o755);
+        let path = OsString::from(".");
+
+        assert_eq!(
+            fixture.resolve("wine", Some(&path)),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn resolves_relative_path_directory() {
+        let fixture = Fixture::new();
+        let wine = fixture.file("bin/wine", 0o755);
+        let path = OsString::from("bin");
+
+        assert_eq!(
+            fixture.resolve("wine", Some(&path)),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn respects_empty_path_component() {
+        let fixture = Fixture::new();
+        let wine = fixture.file("wine", 0o755);
+        let path = OsString::from(":missing");
+
+        assert_eq!(
+            fixture.resolve("wine", Some(&path)),
+            Some(wine)
+        );
+    }
+
+    #[test]
+    fn rejects_missing_and_empty_entries() {
+        let fixture = Fixture::new();
+
+        assert_eq!(fixture.resolve("./missing/wine", None), None);
+        assert_eq!(fixture.resolve("", None), None);
+    }
+
+    #[test]
+    fn rejects_non_executable_explicit_entry() {
+        let fixture = Fixture::new();
+        fixture.file("bin/wine", 0o644);
+
+        assert_eq!(fixture.resolve("./bin/wine", None), None);
+    }
+
+    #[test]
+    fn skips_broken_symlink() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.root.join("first")).unwrap();
+        symlink("missing", fixture.root.join("first/wine")).unwrap();
+
+        let wine = fixture.file("second/wine", 0o755);
+        let path = fixture.search_path(&["first", "second"]);
+
+        assert_eq!(
+            fixture.resolve("wine", Some(&path)),
+            Some(wine)
+        );
+    }
 }

@@ -1,13 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::core_data_structures::{
-    MountSpecification, SandboxContext, TargetCategory, TargetSpecification,
+    MountSpecification, SandboxContext, TargetCategory, TargetSpecification, ResolvedWineEngine,
 };
 use crate::file_system_utilities::{
     fs_absolute_path_secure,
     ensure_mount_point_exists_in_sandbox_home,
     get_unique_non_system_parent_paths,
-    resolve_wine_runner_root_directory_from_binary_path,
 };
 
 // ==========================================
@@ -48,7 +47,7 @@ pub fn determine_if_path_is_prohibited_shared_system_directory(
 pub fn collect_mount_specifications(
     sandbox_context_representing_runtime_environment: &SandboxContext,
     target_specification_representing_validated_execution: &TargetSpecification,
-    option_representing_cli_custom_wine_path: &Option<String>,
+    resolved_wine_engine: &ResolvedWineEngine,
 ) -> Vec<MountSpecification> {
     let mut vector_of_mount_specifications: Vec<MountSpecification> = Vec::new();
     let pyramid = &sandbox_context_representing_runtime_environment.configuration_pyramid_representing_all_layers;
@@ -155,28 +154,24 @@ pub fn collect_mount_specifications(
         }
     }
 
-    let string_representing_custom_wine_binary_path = if let Some(string_representing_cli_wine_path) = option_representing_cli_custom_wine_path {
-        string_representing_cli_wine_path.clone()
-    } else {
-        pyramid.resolve_configuration_value("WINER_WINE_PATH", "wine")
-    };
-
-    if string_representing_custom_wine_binary_path != "wine" && (string_representing_custom_wine_binary_path.contains('/') || string_representing_custom_wine_binary_path.contains('\\')) {
-        let path_buf_representing_wine_binary = fs_absolute_path_secure(Path::new(&string_representing_custom_wine_binary_path));
-        
-        if let Some(path_buf_representing_inferred_runner_root) = resolve_wine_runner_root_directory_from_binary_path(&path_buf_representing_wine_binary) {
-            if determine_if_path_is_prohibited_shared_system_directory(&path_buf_representing_inferred_runner_root, &sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory) {
-                eprintln!("[bwrap-winer] WARNING: The resolved Wine Runner Root ({:?}) is a prohibited shared system directory.", path_buf_representing_inferred_runner_root);
-                eprintln!("[bwrap-winer] For security, auto-mounting is disabled for shared paths to prevent sandbox escape.");
-            } else {
-                vector_of_mount_specifications.push(MountSpecification {
-                    path_buf_representing_host_source: path_buf_representing_inferred_runner_root.clone(),
-                    path_buf_representing_container_destination: path_buf_representing_inferred_runner_root,
-                    boolean_flag_indicating_readonly: true,
-                    boolean_flag_indicating_try_only: false,
-                    boolean_flag_indicating_host_directory_creation_allowed: false,
-                });
-            }
+    if let Some(runner_root) = &resolved_wine_engine.runner_root {
+        if determine_if_path_is_prohibited_shared_system_directory(
+            runner_root,
+            &sandbox_context_representing_runtime_environment
+                .path_buf_representing_host_home_directory,
+        ) {
+            eprintln!(
+                "[bwrap-winer] NOTICE: Skipping automatic bind of shared Runner root {:?}.",
+                runner_root
+            );
+        } else {
+            vector_of_mount_specifications.push(MountSpecification {
+                path_buf_representing_host_source: runner_root.clone(),
+                path_buf_representing_container_destination: runner_root.clone(),
+                boolean_flag_indicating_readonly: true,
+                boolean_flag_indicating_try_only: false,
+                boolean_flag_indicating_host_directory_creation_allowed: false,
+            });
         }
     }
 

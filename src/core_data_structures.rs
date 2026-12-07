@@ -60,6 +60,12 @@ pub struct TargetSpecification {
     pub vector_of_strings_representing_remaining_cli_arguments: Vec<String>,
 }
 
+/// 已完成路径结算的 Wine 引擎，供后续执行管线共享。
+pub struct ResolvedWineEngine {
+    pub binary_path: PathBuf,
+    pub runner_root: Option<PathBuf>,
+}
+
 /// 挂载描述规范实体：用于将所有沙箱内外的数据流映射完全管线化。
 pub struct MountSpecification {
     pub path_buf_representing_host_source: PathBuf,

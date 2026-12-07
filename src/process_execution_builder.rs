@@ -1,8 +1,9 @@
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 
-use crate::core_data_structures::{MountSpecification, SandboxContext, TargetCategory, TargetSpecification};
-use crate::file_system_utilities::{fs_absolute_path_secure, resolve_wine_runner_root_directory_from_binary_path};
+use crate::core_data_structures::{MountSpecification, SandboxContext, TargetCategory, TargetSpecification, ResolvedWineEngine};
+use crate::file_system_utilities::fs_absolute_path_secure;
+use crate::sandbox_mount_pipeline::determine_if_path_is_prohibited_shared_system_directory;
 
 // ==========================================
 // 💡 命令行基础调度与帮助信息
@@ -108,7 +109,7 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     target_specification_representing_validated_execution: TargetSpecification,
     vector_of_strings_representing_sorted_directories_to_create: Vec<String>,
     vector_of_verified_mount_specifications: Vec<MountSpecification>,
-    option_representing_cli_custom_wine_path: Option<String>,
+    resolved_wine_engine: ResolvedWineEngine,
 ) -> ! {
     let mut vector_of_strings_representing_bubblewrap_command_arguments: Vec<String> = Vec::new();
     let pyramid = &sandbox_context_representing_runtime_environment.configuration_pyramid_representing_all_layers;
@@ -238,25 +239,21 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("LD_PRELOAD"));
 
     // 引擎环境配置与库路径嗅探
-    let string_representing_custom_wine_binary_path = if let Some(string_representing_cli_wine_path) = option_representing_cli_custom_wine_path {
-        fs_absolute_path_secure(Path::new(&string_representing_cli_wine_path)).to_string_lossy().into_owned()
-    } else {
-        let string_representing_wine_path_raw = pyramid.resolve_configuration_value("WINER_WINE_PATH", "wine");
-        if string_representing_wine_path_raw == "wine" {
-            string_representing_wine_path_raw
-        } else {
-            fs_absolute_path_secure(Path::new(&string_representing_wine_path_raw)).to_string_lossy().into_owned()
-        }
-    };
+    let string_representing_custom_wine_binary_path =
+        resolved_wine_engine.binary_path.to_string_lossy().into_owned();
 
     let boolean_flag_indicating_ld_library_path_injection_needed = pyramid.resolve_configuration_value("LD_LIBRARY_PATH", "").is_empty();
     let boolean_flag_indicating_gst_plugin_path_injection_needed = pyramid.resolve_configuration_value("GST_PLUGIN_PATH", "").is_empty();
     let mut string_representing_sniffed_gst_plugin_path = String::new();
 
-    if string_representing_custom_wine_binary_path != "wine" && (string_representing_custom_wine_binary_path.contains('/') || string_representing_custom_wine_binary_path.contains('\\')) {
-        let path_buf_representing_wine_binary = std::path::PathBuf::from(&string_representing_custom_wine_binary_path);
-        if let Some(path_buf_representing_inferred_runner_root) = resolve_wine_runner_root_directory_from_binary_path(&path_buf_representing_wine_binary) {
-            
+    if let Some(path_buf_representing_inferred_runner_root) =
+        &resolved_wine_engine.runner_root
+    {
+        if !determine_if_path_is_prohibited_shared_system_directory(
+            path_buf_representing_inferred_runner_root,
+            &sandbox_context_representing_runtime_environment
+                .path_buf_representing_host_home_directory,
+        ) {
             if boolean_flag_indicating_ld_library_path_injection_needed {
                 let mut vector_of_strings_representing_inferred_library_paths = Vec::new();
                 let array_of_strings_representing_potential_library_subdirectories = ["lib", "lib64", "files/lib", "files/lib64"];

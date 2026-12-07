@@ -15,6 +15,7 @@ use configuration_management::{
 use target_resolution_engine::{
     parse_target_executable_and_remaining_arguments_from_cli,
     resolve_sandbox_identity,
+    resolve_wine_engine,
     resolve_target_executable_and_validate_via_multi_arg_scanner,
 };
 use sandbox_mount_pipeline::{
@@ -93,6 +94,12 @@ fn main() {
         configuration_pyramid_representing_all_layers,
     };
 
+    // 统一结算 Wine 引擎，供扫描、挂载和执行阶段共享。
+    let resolved_wine_engine = resolve_wine_engine(
+        &sandbox_context_representing_runtime_environment,
+        &option_representing_cli_custom_wine_path,
+    );
+
     // 8. 确保沙箱持久化目录存在
     sandbox_context_representing_runtime_environment.ensure_sandbox_root_and_home_directories_exist();
 
@@ -104,14 +111,14 @@ fn main() {
     let target_specification_representing_validated_execution = resolve_target_executable_and_validate_via_multi_arg_scanner(
         vector_of_strings_representing_raw_target_and_arguments,
         &sandbox_context_representing_runtime_environment,
-        &option_representing_cli_custom_wine_path,
+        &resolved_wine_engine,
     );
 
     // 10. [核心] 通过通用安全门禁生成穿透挂载清单
     let vector_of_mount_specifications = collect_mount_specifications(
         &sandbox_context_representing_runtime_environment,
         &target_specification_representing_validated_execution,
-        &option_representing_cli_custom_wine_path,
+        &resolved_wine_engine,
     );
 
     // 11. 执行宿主物理自愈，剔除无效挂载
@@ -127,6 +134,6 @@ fn main() {
         target_specification_representing_validated_execution,
         vector_of_strings_representing_sorted_directories_to_create,
         vector_of_verified_mount_specifications,
-        option_representing_cli_custom_wine_path,
+        resolved_wine_engine,
     );
 }
