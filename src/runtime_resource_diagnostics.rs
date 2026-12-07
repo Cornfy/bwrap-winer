@@ -11,20 +11,20 @@ const LOW_AVAILABLE_MEMORY_WARNING_THRESHOLD_IN_KIBIBYTES: u64 =
 fn parse_available_memory_in_kibibytes(
     string_slice_representing_linux_memory_information: &str,
 ) -> Option<u64> {
-    for line in string_slice_representing_linux_memory_information.lines() {
-        let Some(value) = line.strip_prefix("MemAvailable:") else {
+    for string_slice_representing_linux_memory_information_line in string_slice_representing_linux_memory_information.lines() {
+        let Some(string_slice_representing_raw_available_memory_fields) = string_slice_representing_linux_memory_information_line.strip_prefix("MemAvailable:") else {
             continue;
         };
 
-        let mut fields = value.split_whitespace();
+        let mut iterator_of_available_memory_fields = string_slice_representing_raw_available_memory_fields.split_whitespace();
 
-        let available_memory = fields.next()?.parse::<u64>().ok()?;
+        let unsigned_64_bit_integer_representing_available_memory_in_kibibytes = iterator_of_available_memory_fields.next()?.parse::<u64>().ok()?;
 
-        if fields.next()? != "kB" || fields.next().is_some() {
+        if iterator_of_available_memory_fields.next()? != "kB" || iterator_of_available_memory_fields.next().is_some() {
             return None;
         }
 
-        return Some(available_memory);
+        return Some(unsigned_64_bit_integer_representing_available_memory_in_kibibytes);
     }
 
     None
@@ -32,49 +32,49 @@ fn parse_available_memory_in_kibibytes(
 
 /// 判断可用内存是否低于临时运行空间的预警阈值。
 fn determine_if_available_memory_requires_warning(
-    available_memory_in_kibibytes: u64,
+    unsigned_64_bit_integer_representing_available_memory_in_kibibytes: u64,
 ) -> bool {
-    available_memory_in_kibibytes
+    unsigned_64_bit_integer_representing_available_memory_in_kibibytes
         < LOW_AVAILABLE_MEMORY_WARNING_THRESHOLD_IN_KIBIBYTES
 }
 
 /// 仅对实际启用了临时运行空间的执行规划进行非阻塞式资源预警。
 /// 此检查不估算沙箱 tmpfs 的实际容量，也不改变执行授权。
 pub fn warn_if_ephemeral_runtime_memory_pressure_is_high(
-    primary_target_execution_plan: &PrimaryTargetExecutionPlan,
+    primary_target_execution_plan_representing_resolved_sandbox_paths: &PrimaryTargetExecutionPlan,
 ) {
-    let ephemeral_runtime_is_enabled =
-        primary_target_execution_plan
+    let boolean_flag_indicating_ephemeral_runtime_directory_enabled =
+        primary_target_execution_plan_representing_resolved_sandbox_paths
             .option_representing_automatic_mount_specification_for_primary_target
             .as_ref()
-            .is_some_and(|mount_specification| {
-                mount_specification
+            .is_some_and(|mount_specification_representing_primary_target_mount| {
+                mount_specification_representing_primary_target_mount
                     .mount_specification_origin_representing_authorization_source
                     == MountSpecificationOrigin::PrimaryTargetEphemeralRelocation
             });
 
-    if !ephemeral_runtime_is_enabled {
+    if !boolean_flag_indicating_ephemeral_runtime_directory_enabled {
         return;
     }
 
-    let Ok(memory_information) =
+    let Ok(string_representing_linux_memory_information) =
         std::fs::read_to_string("/proc/meminfo")
     else {
         return;
     };
 
-    let Some(available_memory_in_kibibytes) =
-        parse_available_memory_in_kibibytes(&memory_information)
+    let Some(unsigned_64_bit_integer_representing_available_memory_in_kibibytes) =
+        parse_available_memory_in_kibibytes(&string_representing_linux_memory_information)
     else {
         return;
     };
 
     if determine_if_available_memory_requires_warning(
-        available_memory_in_kibibytes,
+        unsigned_64_bit_integer_representing_available_memory_in_kibibytes,
     ) {
         eprintln!(
             "[bwrap-winer] WARNING: Low available host memory ({} MiB). The ephemeral runtime uses tmpfs. Temporary file writes may fail under memory or storage pressure. This is not a measurement of available tmpfs capacity. Continuing execution.",
-            available_memory_in_kibibytes / 1024,
+            unsigned_64_bit_integer_representing_available_memory_in_kibibytes / 1024,
         );
     }
 }
@@ -86,14 +86,14 @@ mod runtime_resource_diagnostics_tests {
 
     #[test]
     fn parses_available_memory() {
-        let information = [
+        let string_representing_test_linux_memory_information = [
             "MemTotal:       8192000 kB",
             "MemFree:         128000 kB",
             "MemAvailable:   2048000 kB",
         ].join(&char::from(10).to_string());
 
         assert_eq!(
-            parse_available_memory_in_kibibytes(&information),
+            parse_available_memory_in_kibibytes(&string_representing_test_linux_memory_information),
             Some(2048000),
         );
     }

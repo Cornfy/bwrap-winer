@@ -9,39 +9,39 @@ use crate::core_data_structures::ConfigurationPyramid;
 
 /// 纯标准库实现的高效扁平 TOML/配置文件解析器，支持过滤整行注释、行尾注释及剔除包裹引号。
 pub fn parse_simple_flat_toml_file_into_hash_map(
-    path_to_configuration_file: &Path,
+    path_slice_representing_configuration_file: &Path,
 ) -> HashMap<String, String> {
     let mut hash_map_representing_configuration_keys_and_values = HashMap::new();
-    if !path_to_configuration_file.exists() {
+    if !path_slice_representing_configuration_file.exists() {
         return hash_map_representing_configuration_keys_and_values;
     }
-    if let Ok(string_representing_file_content) = std::fs::read_to_string(path_to_configuration_file) {
-        for string_slice_representing_line in string_representing_file_content.lines() {
-            let string_slice_representing_trimmed_line = string_slice_representing_line.trim();
+    if let Ok(string_representing_configuration_file_content) = std::fs::read_to_string(path_slice_representing_configuration_file) {
+        for string_slice_representing_configuration_file_line in string_representing_configuration_file_content.lines() {
+            let string_slice_representing_trimmed_configuration_file_line = string_slice_representing_configuration_file_line.trim();
             
             // 过滤空白行和标准注释行
-            if string_slice_representing_trimmed_line.is_empty()
-                || string_slice_representing_trimmed_line.starts_with('#')
-                || string_slice_representing_trimmed_line.starts_with(';')
+            if string_slice_representing_trimmed_configuration_file_line.is_empty()
+                || string_slice_representing_trimmed_configuration_file_line.starts_with('#')
+                || string_slice_representing_trimmed_configuration_file_line.starts_with(';')
             {
                 continue;
             }
             
-            if let Some(usize_representing_equals_index) = string_slice_representing_trimmed_line.find('=') {
-                let string_representing_key = string_slice_representing_trimmed_line[..usize_representing_equals_index].trim().to_uppercase();
-                let string_representing_raw_value = string_slice_representing_trimmed_line[usize_representing_equals_index + 1..].trim();
+            if let Some(unsigned_integer_representing_equals_sign_index) = string_slice_representing_trimmed_configuration_file_line.find('=') {
+                let string_representing_configuration_key = string_slice_representing_trimmed_configuration_file_line[..unsigned_integer_representing_equals_sign_index].trim().to_uppercase();
+                let string_slice_representing_raw_configuration_value = string_slice_representing_trimmed_configuration_file_line[unsigned_integer_representing_equals_sign_index + 1..].trim();
 
                 // 移除潜在的行尾注释部分（如 value # comment）
-                let string_slice_representing_value_without_comment = if let Some(usize_representing_comment_index) = string_representing_raw_value.find('#') {
-                    string_representing_raw_value[..usize_representing_comment_index].trim()
-                } else if let Some(usize_representing_comment_index) = string_representing_raw_value.find(';') {
-                    string_representing_raw_value[..usize_representing_comment_index].trim()
+                let string_slice_representing_value_without_comment = if let Some(unsigned_integer_representing_inline_comment_index) = string_slice_representing_raw_configuration_value.find('#') {
+                    string_slice_representing_raw_configuration_value[..unsigned_integer_representing_inline_comment_index].trim()
+                } else if let Some(unsigned_integer_representing_inline_comment_index) = string_slice_representing_raw_configuration_value.find(';') {
+                    string_slice_representing_raw_configuration_value[..unsigned_integer_representing_inline_comment_index].trim()
                 } else {
-                    string_representing_raw_value
+                    string_slice_representing_raw_configuration_value
                 };
 
                 // 移除两侧的单引号或双引号
-                let string_representing_cleaned_value = if (string_slice_representing_value_without_comment.starts_with('"')
+                let string_representing_cleaned_configuration_value = if (string_slice_representing_value_without_comment.starts_with('"')
                     && string_slice_representing_value_without_comment.ends_with('"'))
                     || (string_slice_representing_value_without_comment.starts_with('\'')
                         && string_slice_representing_value_without_comment.ends_with('\''))
@@ -54,7 +54,7 @@ pub fn parse_simple_flat_toml_file_into_hash_map(
                 } else {
                     string_slice_representing_value_without_comment.to_string()
                 };
-                hash_map_representing_configuration_keys_and_values.insert(string_representing_key, string_representing_cleaned_value);
+                hash_map_representing_configuration_keys_and_values.insert(string_representing_configuration_key, string_representing_cleaned_configuration_value);
             }
         }
     }
@@ -84,26 +84,26 @@ pub fn resolve_host_environment_base_paths() -> (PathBuf, String, PathBuf) {
 
 /// 解析数据根目录 (Data Root)。允许在基础全局配置中通过 WINER_DATA_ROOT 覆盖默认位置。
 pub fn resolve_sandbox_data_root_directory(
-    path_buf_representing_host_home_directory: &Path,
-    path_buf_representing_global_config_root: &Path,
+    path_slice_representing_host_home_directory: &Path,
+    path_slice_representing_global_config_root: &Path,
 ) -> PathBuf {
     // 提前单次解析全局 config.toml，仅用于在此处推导数据存储位置被覆盖的情况
-    let path_buf_representing_global_configuration_file_path = path_buf_representing_global_config_root.join("config.toml");
+    let path_buf_representing_global_configuration_file_path = path_slice_representing_global_config_root.join("config.toml");
     let hash_map_representing_global_configuration_keys_and_values = parse_simple_flat_toml_file_into_hash_map(&path_buf_representing_global_configuration_file_path);
 
     let path_buf_representing_default_data_root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| path_buf_representing_host_home_directory.join(".local/share"))
+        .unwrap_or_else(|| path_slice_representing_host_home_directory.join(".local/share"))
         .join("bwrap-winer/sandboxes");
 
     // 使用新的 ConfigurationPyramid 临时实例进行查询，自动继承环境变量优先级
-    let temporary_early_stage_configuration_pyramid = ConfigurationPyramid::new(
+    let configuration_pyramid_representing_early_stage_configuration_layers = ConfigurationPyramid::new(
         hash_map_representing_global_configuration_keys_and_values,
         HashMap::new(),
         HashMap::new(),
     );
 
-    let string_representing_data_root_resolved_value = temporary_early_stage_configuration_pyramid.resolve_configuration_value(
+    let string_representing_data_root_resolved_value = configuration_pyramid_representing_early_stage_configuration_layers.resolve_configuration_value(
         "WINER_DATA_ROOT",
         &path_buf_representing_default_data_root.to_string_lossy(),
     );
@@ -113,25 +113,25 @@ pub fn resolve_sandbox_data_root_directory(
 
 /// 一次性加载 3 个维度的 TOML 配置文件并组装成配置金字塔实体
 pub fn load_configuration_hierarchy(
-    path_buf_representing_global_config_root: &Path,
-    path_buf_representing_sandbox_data_root_directory: &Path,
-    string_representing_derived_sandbox_identifier: &str,
+    path_slice_representing_global_config_root: &Path,
+    path_slice_representing_sandbox_data_root_directory: &Path,
+    string_slice_representing_derived_sandbox_identifier: &str,
 ) -> ConfigurationPyramid {
-    let path_buf_representing_global_configuration_file_path = path_buf_representing_global_config_root.join("config.toml");
+    let path_buf_representing_global_configuration_file_path = path_slice_representing_global_config_root.join("config.toml");
     let hash_map_representing_global_configuration_keys_and_values = parse_simple_flat_toml_file_into_hash_map(
         &path_buf_representing_global_configuration_file_path,
     );
 
     // 🚨 修正：将沙箱专属配置放入 IDs/ 子目录下，规避 WINER_ID=config 冲突
-    let path_buf_representing_sandbox_specific_user_config_path = path_buf_representing_global_config_root
+    let path_buf_representing_sandbox_specific_user_config_path = path_slice_representing_global_config_root
         .join("IDs")
-        .join(format!("{}.toml", string_representing_derived_sandbox_identifier));
+        .join(format!("{}.toml", string_slice_representing_derived_sandbox_identifier));
         
     let hash_map_representing_sandbox_specific_user_configuration_keys_and_values = parse_simple_flat_toml_file_into_hash_map(
         &path_buf_representing_sandbox_specific_user_config_path,
     );
 
-    let path_buf_representing_sandbox_root_directory = path_buf_representing_sandbox_data_root_directory.join(string_representing_derived_sandbox_identifier);
+    let path_buf_representing_sandbox_root_directory = path_slice_representing_sandbox_data_root_directory.join(string_slice_representing_derived_sandbox_identifier);
     let path_buf_representing_sandbox_local_configuration_file_path = path_buf_representing_sandbox_root_directory.join("winer_meta.toml");
     let hash_map_representing_sandbox_local_configuration_keys_and_values = parse_simple_flat_toml_file_into_hash_map(
         &path_buf_representing_sandbox_local_configuration_file_path,

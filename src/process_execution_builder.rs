@@ -54,16 +54,16 @@ pub fn print_bwrap_winer_help_information() {
     println!("    WINEPREFIX       Specific Host Wine prefix to automatically pass-through and heal.");
 }
 
-pub fn handle_help_command_if_needed(vector_of_strings_representing_command_line_arguments: &[String]) {
-    if vector_of_strings_representing_command_line_arguments.is_empty()
-        || vector_of_strings_representing_command_line_arguments[0] == "-h"
-        || vector_of_strings_representing_command_line_arguments[0] == "--help"
+pub fn handle_help_command_if_needed(slice_of_strings_representing_command_line_arguments: &[String]) {
+    if slice_of_strings_representing_command_line_arguments.is_empty()
+        || slice_of_strings_representing_command_line_arguments[0] == "-h"
+        || slice_of_strings_representing_command_line_arguments[0] == "--help"
     {
         if std::env::var("WINER_EXE_PATH").is_err() && std::env::var("WINER_ID").is_err() {
             print_bwrap_winer_help_information();
             std::process::exit(0);
-        } else if !vector_of_strings_representing_command_line_arguments.is_empty() && 
-                  (vector_of_strings_representing_command_line_arguments[0] == "-h" || vector_of_strings_representing_command_line_arguments[0] == "--help") {
+        } else if !slice_of_strings_representing_command_line_arguments.is_empty() &&
+                  (slice_of_strings_representing_command_line_arguments[0] == "-h" || slice_of_strings_representing_command_line_arguments[0] == "--help") {
             print_bwrap_winer_help_information();
             std::process::exit(0);
         }
@@ -71,25 +71,25 @@ pub fn handle_help_command_if_needed(vector_of_strings_representing_command_line
 }
 
 pub fn handle_list_command_if_needed(
-    vector_of_strings_representing_command_line_arguments: &[String],
-    path_buf_representing_sandbox_data_root_directory: &Path,
+    slice_of_strings_representing_command_line_arguments: &[String],
+    path_slice_representing_sandbox_data_root_directory: &Path,
 ) {
-    if !vector_of_strings_representing_command_line_arguments.is_empty() && vector_of_strings_representing_command_line_arguments[0] == "--list" {
+    if !slice_of_strings_representing_command_line_arguments.is_empty() && slice_of_strings_representing_command_line_arguments[0] == "--list" {
         println!("📦 bwrap-winer - List of active sandboxes:");
-        if path_buf_representing_sandbox_data_root_directory.exists() {
-            if let Ok(read_dir_representing_sandbox_directories) = std::fs::read_dir(path_buf_representing_sandbox_data_root_directory) {
-                let mut count = 0;
-                for dir_entry_result in read_dir_representing_sandbox_directories {
-                    if let Ok(dir_entry) = dir_entry_result {
-                        if let Ok(file_type) = dir_entry.file_type() {
-                            if file_type.is_dir() {
-                                println!("  - {}", dir_entry.file_name().to_string_lossy());
-                                count += 1;
+        if path_slice_representing_sandbox_data_root_directory.exists() {
+            if let Ok(read_dir_representing_sandbox_directories) = std::fs::read_dir(path_slice_representing_sandbox_data_root_directory) {
+                let mut integer_representing_discovered_sandbox_directory_count = 0;
+                for result_representing_sandbox_directory_entry in read_dir_representing_sandbox_directories {
+                    if let Ok(directory_entry_representing_candidate_sandbox) = result_representing_sandbox_directory_entry {
+                        if let Ok(file_type_representing_candidate_sandbox_directory_entry) = directory_entry_representing_candidate_sandbox.file_type() {
+                            if file_type_representing_candidate_sandbox_directory_entry.is_dir() {
+                                println!("  - {}", directory_entry_representing_candidate_sandbox.file_name().to_string_lossy());
+                                integer_representing_discovered_sandbox_directory_count += 1;
                             }
                         }
                     }
                 }
-                if count == 0 {
+                if integer_representing_discovered_sandbox_directory_count == 0 {
                     println!("  (No sandboxes found)");
                 }
             }
@@ -110,12 +110,12 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     primary_target_execution_plan_representing_resolved_sandbox_paths: PrimaryTargetExecutionPlan,
     vector_of_strings_representing_sorted_directories_to_create: Vec<String>,
     vector_of_verified_mount_specifications: Vec<MountSpecification>,
-    resolved_wine_engine: ResolvedWineEngine,
+    resolved_wine_engine_representing_selected_execution_engine: ResolvedWineEngine,
 ) -> ! {
     let mut vector_of_strings_representing_bubblewrap_command_arguments: Vec<String> = Vec::new();
-    let pyramid = &sandbox_context_representing_runtime_environment.configuration_pyramid_representing_all_layers;
+    let configuration_pyramid_representing_all_layers = &sandbox_context_representing_runtime_environment.configuration_pyramid_representing_all_layers;
 
-    let path_buf_representing_canonicalized_sandbox_home = fs_absolute_path_secure(&sandbox_context_representing_runtime_environment.path_buf_representing_sandbox_home_directory);
+    let path_buf_representing_canonicalized_physical_sandbox_home_directory = fs_absolute_path_secure(&sandbox_context_representing_runtime_environment.path_buf_representing_sandbox_home_directory);
 
     // ==========================================
     // 1. 系统核心挂载、挂载点创建及硬件节点
@@ -192,10 +192,10 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("LOGNAME"));
     vector_of_strings_representing_bubblewrap_command_arguments.push(sandbox_context_representing_runtime_environment.string_representing_host_username);
 
-    for verified_mount_spec in vector_of_verified_mount_specifications {
-        let string_representing_host_source_path = verified_mount_spec.path_buf_representing_host_source.to_string_lossy().into_owned();
-        let string_representing_container_destination_path = verified_mount_spec.path_buf_representing_container_destination.to_string_lossy().into_owned();
-        if verified_mount_spec.boolean_flag_indicating_readonly {
+    for mount_specification_representing_verified_mount in vector_of_verified_mount_specifications {
+        let string_representing_host_source_path = mount_specification_representing_verified_mount.path_buf_representing_host_source.to_string_lossy().into_owned();
+        let string_representing_container_destination_path = mount_specification_representing_verified_mount.path_buf_representing_container_destination.to_string_lossy().into_owned();
+        if mount_specification_representing_verified_mount.boolean_flag_indicating_readonly {
             vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("--ro-bind"));
         } else {
             vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("--bind"));
@@ -209,15 +209,15 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     // ==========================================
 
     // 💡 架构升级：通过暴露的方法直接获取全部 Keys，消除对内部 HashMap 的暴露
-    let mut vector_of_all_configuration_keys = pyramid.get_all_configuration_keys();
+    let mut vector_of_all_configuration_keys = configuration_pyramid_representing_all_layers.get_all_configuration_keys();
     // 确保 WINEPREFIX 和 WINER_EXE_PATH 必定被计算和注入
     if !vector_of_all_configuration_keys.contains(&String::from("WINEPREFIX")) { vector_of_all_configuration_keys.push(String::from("WINEPREFIX")); }
     if !vector_of_all_configuration_keys.contains(&String::from("WINER_EXE_PATH")) { vector_of_all_configuration_keys.push(String::from("WINER_EXE_PATH")); }
     
-    for string_representing_key in vector_of_all_configuration_keys {
-        if !string_representing_key.starts_with("WINER_") || string_representing_key == "WINER_EXE_PATH" {
+    for string_representing_configuration_key in vector_of_all_configuration_keys {
+        if !string_representing_configuration_key.starts_with("WINER_") || string_representing_configuration_key == "WINER_EXE_PATH" {
             // WINER_EXE_PATH 必须与实际传递给 Wine 的物理主目标路径一致。
-            if string_representing_key == "WINER_EXE_PATH"
+            if string_representing_configuration_key == "WINER_EXE_PATH"
                 && primary_target_execution_plan_representing_resolved_sandbox_paths
                     .option_representing_host_absolute_path_to_primary_target_executable
                     .is_some()
@@ -238,31 +238,31 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
 
 
             // WINEPREFIX 注入路径必须与挂载及一致性验证语义相同。
-            if string_representing_key == "WINEPREFIX" {
-                let configured_wine_prefix =
-                    pyramid.resolve_configuration_value("WINEPREFIX", "");
+            if string_representing_configuration_key == "WINEPREFIX" {
+                let string_representing_configured_wine_prefix =
+                    configuration_pyramid_representing_all_layers.resolve_configuration_value("WINEPREFIX", "");
 
-                let expected_host_wine_prefix =
-                    if configured_wine_prefix.is_empty() {
-                        path_buf_representing_canonicalized_sandbox_home
+                let path_buf_representing_expected_host_wine_prefix_directory =
+                    if string_representing_configured_wine_prefix.is_empty() {
+                        path_buf_representing_canonicalized_physical_sandbox_home_directory
                             .join(".wine")
                     } else {
                         fs_absolute_path_secure(
-                            Path::new(&configured_wine_prefix),
+                            Path::new(&string_representing_configured_wine_prefix),
                         )
                     };
 
-                let container_wine_prefix =
-                    if let Ok(relative_subpath) =
-                        expected_host_wine_prefix.strip_prefix(
-                            &path_buf_representing_canonicalized_sandbox_home,
+                let path_buf_representing_wine_prefix_directory_inside_sandbox =
+                    if let Ok(path_slice_representing_wine_prefix_subpath_within_physical_sandbox_home) =
+                        path_buf_representing_expected_host_wine_prefix_directory.strip_prefix(
+                            &path_buf_representing_canonicalized_physical_sandbox_home_directory,
                         )
                     {
                         sandbox_context_representing_runtime_environment
                             .path_buf_representing_host_home_directory
-                            .join(relative_subpath)
+                            .join(path_slice_representing_wine_prefix_subpath_within_physical_sandbox_home)
                     } else {
-                        expected_host_wine_prefix
+                        path_buf_representing_expected_host_wine_prefix_directory
                     };
 
                 vector_of_strings_representing_bubblewrap_command_arguments
@@ -272,26 +272,26 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
                     .push(String::from("WINEPREFIX"));
 
                 vector_of_strings_representing_bubblewrap_command_arguments
-                    .push(container_wine_prefix.to_string_lossy().into_owned());
+                    .push(path_buf_representing_wine_prefix_directory_inside_sandbox.to_string_lossy().into_owned());
 
                 continue;
             }
 
-            let mut string_representing_resolved_value = pyramid.resolve_configuration_value(&string_representing_key, "");
+            let mut string_representing_resolved_value = configuration_pyramid_representing_all_layers.resolve_configuration_value(&string_representing_configuration_key, "");
             if !string_representing_resolved_value.is_empty() {
                 // 如果 WINEPREFIX/EXE_PATH 落在沙箱内部，需进行容器内路径转换，保证其投射到假的 $HOME 中
-                if string_representing_key == "WINEPREFIX" || string_representing_key == "WINER_EXE_PATH" {
+                if string_representing_configuration_key == "WINEPREFIX" || string_representing_configuration_key == "WINER_EXE_PATH" {
                     let path_buf_representing_custom_path = fs_absolute_path_secure(Path::new(&string_representing_resolved_value));
                     
-                    if path_buf_representing_custom_path.starts_with(&path_buf_representing_canonicalized_sandbox_home) {
-                        if let Ok(path_slice_representing_relative_subpath) = path_buf_representing_custom_path.strip_prefix(&path_buf_representing_canonicalized_sandbox_home) {
+                    if path_buf_representing_custom_path.starts_with(&path_buf_representing_canonicalized_physical_sandbox_home_directory) {
+                        if let Ok(path_slice_representing_relative_subpath) = path_buf_representing_custom_path.strip_prefix(&path_buf_representing_canonicalized_physical_sandbox_home_directory) {
                             let path_buf_representing_in_container_path = sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory.join(path_slice_representing_relative_subpath);
                             string_representing_resolved_value = path_buf_representing_in_container_path.to_string_lossy().into_owned();
                         }
                     }
                 }
                 vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("--setenv"));
-                vector_of_strings_representing_bubblewrap_command_arguments.push(string_representing_key);
+                vector_of_strings_representing_bubblewrap_command_arguments.push(string_representing_configuration_key);
                 vector_of_strings_representing_bubblewrap_command_arguments.push(string_representing_resolved_value);
             }
         }
@@ -301,26 +301,26 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     vector_of_strings_representing_bubblewrap_command_arguments.push(String::from("LD_PRELOAD"));
 
     // 引擎环境配置与库路径嗅探
-    let string_representing_custom_wine_binary_path =
-        resolved_wine_engine.binary_path.to_string_lossy().into_owned();
+    let string_representing_canonicalized_wine_engine_executable_path =
+        resolved_wine_engine_representing_selected_execution_engine.path_buf_representing_canonicalized_wine_engine_executable.to_string_lossy().into_owned();
 
-    let boolean_flag_indicating_ld_library_path_injection_needed = pyramid.resolve_configuration_value("LD_LIBRARY_PATH", "").is_empty();
-    let boolean_flag_indicating_gst_plugin_path_injection_needed = pyramid.resolve_configuration_value("GST_PLUGIN_PATH", "").is_empty();
+    let boolean_flag_indicating_ld_library_path_injection_needed = configuration_pyramid_representing_all_layers.resolve_configuration_value("LD_LIBRARY_PATH", "").is_empty();
+    let boolean_flag_indicating_gst_plugin_path_injection_needed = configuration_pyramid_representing_all_layers.resolve_configuration_value("GST_PLUGIN_PATH", "").is_empty();
     let mut string_representing_sniffed_gst_plugin_path = String::new();
 
     if let WineEngineAccessPolicy::RunnerDirectory(
-        path_buf_representing_inferred_runner_root
-    ) = &resolved_wine_engine.access_policy
+        path_buf_reference_representing_authorized_wine_runner_root_directory
+    ) = &resolved_wine_engine_representing_selected_execution_engine.wine_engine_access_policy_representing_automatic_filesystem_authorization
     {
         if boolean_flag_indicating_ld_library_path_injection_needed {
             let mut vector_of_strings_representing_inferred_library_paths = Vec::new();
             let array_of_strings_representing_potential_library_subdirectories = ["lib", "lib64", "files/lib", "files/lib64"];
 
             for string_slice_representing_library_subdirectory in array_of_strings_representing_potential_library_subdirectories {
-                let path_buf_representing_potential_library_path = path_buf_representing_inferred_runner_root.join(string_slice_representing_library_subdirectory);
+                let path_buf_representing_potential_library_path = path_buf_reference_representing_authorized_wine_runner_root_directory.join(string_slice_representing_library_subdirectory);
                 if std::fs::canonicalize(&path_buf_representing_potential_library_path)
-                    .map(|resolved| resolved.is_dir()
-                        && resolved.starts_with(path_buf_representing_inferred_runner_root))
+                    .map(|path_buf_representing_canonicalized_candidate_directory| path_buf_representing_canonicalized_candidate_directory.is_dir()
+                        && path_buf_representing_canonicalized_candidate_directory.starts_with(path_buf_reference_representing_authorized_wine_runner_root_directory))
                     .unwrap_or(false) {
                     vector_of_strings_representing_inferred_library_paths.push(path_buf_representing_potential_library_path.to_string_lossy().into_owned());
                 }
@@ -341,10 +341,10 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
             ];
 
             for string_slice_representing_gst_subdirectory in array_of_strings_representing_potential_gst_subdirectories {
-                let path_buf_representing_potential_gst_path = path_buf_representing_inferred_runner_root.join(string_slice_representing_gst_subdirectory);
+                let path_buf_representing_potential_gst_path = path_buf_reference_representing_authorized_wine_runner_root_directory.join(string_slice_representing_gst_subdirectory);
                 if std::fs::canonicalize(&path_buf_representing_potential_gst_path)
-                    .map(|resolved| resolved.is_dir()
-                        && resolved.starts_with(path_buf_representing_inferred_runner_root))
+                    .map(|path_buf_representing_canonicalized_candidate_directory| path_buf_representing_canonicalized_candidate_directory.is_dir()
+                        && path_buf_representing_canonicalized_candidate_directory.starts_with(path_buf_reference_representing_authorized_wine_runner_root_directory))
                     .unwrap_or(false) {
                     vector_of_strings_representing_inferred_gst_paths.push(path_buf_representing_potential_gst_path.to_string_lossy().into_owned());
                 }
@@ -388,11 +388,11 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     }
     
     // b. 无论目标为何，物理形态必然接管给 Wine 代理（先推入 wine 二进制）
-    vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_custom_wine_binary_path);
+    vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_canonicalized_wine_engine_executable_path);
     
     // c. 预推导前缀指令流完美回填 (Launcher Prefix Backfill)
-    for string_representing_prefix in target_specification_representing_validated_execution.vector_of_strings_representing_launcher_prefix_commands {
-        vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_prefix);
+    for string_representing_launcher_prefix_command in target_specification_representing_validated_execution.vector_of_strings_representing_launcher_prefix_commands {
+        vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_launcher_prefix_command);
     }
     
     // d. 消费已经统一结算的沙箱内部主目标参数。
@@ -406,8 +406,8 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
     // 阶段 3 的 remaining_cli_arguments 在【模式 A (CLI直通)】下已包含所有 CLI 传入的参数；
     // 在【模式 B (纯配置)】下已提前装载了配置中的 WINER_EXE_ARGS 。
     // 此处直接透传 remaining_cli_arguments，既履行了模式 A 下忽略配置的承诺，又保证了模式 B 的参数完整。
-    for string_representing_cli_argument in target_specification_representing_validated_execution.vector_of_strings_representing_remaining_cli_arguments {
-        vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_cli_argument);
+    for string_representing_remaining_execution_argument in target_specification_representing_validated_execution.vector_of_strings_representing_remaining_cli_arguments {
+        vector_of_strings_representing_sandbox_inner_command_execution.push(string_representing_remaining_execution_argument);
     }
     
     // 缝合所有内部指令至 bwrap 参数尾部
@@ -421,8 +421,8 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
 
     let mut command_representing_final_process_replacement_invocation = std::process::Command::new("bwrap");
     command_representing_final_process_replacement_invocation.args(&vector_of_strings_representing_bubblewrap_command_arguments);
-    let error_indicating_failed_process_replacement = command_representing_final_process_replacement_invocation.exec();
+    let io_error_representing_failed_process_replacement = command_representing_final_process_replacement_invocation.exec();
 
-    eprintln!("[bwrap-winer] CRITICAL ERROR: Failed to execute process replacement system call (execve): {:?}", error_indicating_failed_process_replacement);
+    eprintln!("[bwrap-winer] CRITICAL ERROR: Failed to execute process replacement system call (execve): {:?}", io_error_representing_failed_process_replacement);
     std::process::exit(1);
 }

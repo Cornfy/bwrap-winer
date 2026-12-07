@@ -98,7 +98,7 @@ fn main() {
     };
 
     // 统一结算 Wine 引擎，供扫描、挂载和执行阶段共享。
-    let resolved_wine_engine = resolve_wine_engine(
+    let resolved_wine_engine_representing_selected_execution_engine = resolve_wine_engine(
         &sandbox_context_representing_runtime_environment,
         &option_representing_cli_custom_wine_path,
     );
@@ -114,7 +114,7 @@ fn main() {
     let mut target_specification_representing_validated_execution = resolve_target_executable_and_validate_via_multi_arg_scanner(
         vector_of_strings_representing_raw_target_and_arguments,
         &sandbox_context_representing_runtime_environment,
-        &resolved_wine_engine,
+        &resolved_wine_engine_representing_selected_execution_engine,
     );
 
     // 统一结算主目标在沙箱内部的执行参数及工作目录。
@@ -129,7 +129,7 @@ fn main() {
         &sandbox_context_representing_runtime_environment,
         &target_specification_representing_validated_execution,
         &primary_target_execution_plan_representing_resolved_sandbox_paths,
-        &resolved_wine_engine,
+        &resolved_wine_engine_representing_selected_execution_engine,
     );
 
     // 11. 执行宿主物理自愈，剔除无效挂载
@@ -142,17 +142,17 @@ fn main() {
 
 
     // 验证最终挂载覆盖关系不会破坏必要执行资源。
-    if let Err(error) =
+    if let Err(string_representing_required_execution_resource_inconsistency) =
         crate::execution_path_planning::validate_required_execution_resource_consistency(
             &sandbox_context_representing_runtime_environment,
             &primary_target_execution_plan_representing_resolved_sandbox_paths,
-            &resolved_wine_engine,
+            &resolved_wine_engine_representing_selected_execution_engine,
             &vector_of_verified_mount_specifications,
         )
     {
         eprintln!(
             "[bwrap-winer] SECURITY BLOCK: Required execution resource inconsistency: {}",
-            error,
+            string_representing_required_execution_resource_inconsistency,
         );
 
         std::process::exit(1);
@@ -178,6 +178,6 @@ fn main() {
         primary_target_execution_plan_representing_resolved_sandbox_paths,
         vector_of_strings_representing_sorted_directories_to_create,
         vector_of_verified_mount_specifications,
-        resolved_wine_engine,
+        resolved_wine_engine_representing_selected_execution_engine,
     );
 }

@@ -20,25 +20,25 @@ use crate::file_system_utilities::{
 
 /// 从 CLI 提取原始参数，剥离可能的自定义 Wine 引擎声明
 pub fn parse_target_executable_and_remaining_arguments_from_cli(
-    vector_of_strings_representing_command_line_arguments: &[String]
+    slice_of_strings_representing_command_line_arguments: &[String]
 ) -> (Option<String>, Vec<String>) {
     let mut option_representing_cli_custom_wine_path: Option<String> = None;
     let mut vector_of_strings_representing_raw_target_and_arguments: Vec<String> = Vec::new();
 
-    if !vector_of_strings_representing_command_line_arguments.is_empty() {
-        let string_representing_first_argument = &vector_of_strings_representing_command_line_arguments[0];
+    if !slice_of_strings_representing_command_line_arguments.is_empty() {
+        let string_representing_first_argument = &slice_of_strings_representing_command_line_arguments[0];
         let string_representing_first_argument_lowercase = string_representing_first_argument.to_lowercase();
         
         if (string_representing_first_argument_lowercase == "wine"
             || string_representing_first_argument_lowercase == "wine64"
             || string_representing_first_argument_lowercase.ends_with("/wine")
             || string_representing_first_argument_lowercase.ends_with("/wine64"))
-            && vector_of_strings_representing_command_line_arguments.len() > 1
+            && slice_of_strings_representing_command_line_arguments.len() > 1
         {
             option_representing_cli_custom_wine_path = Some(string_representing_first_argument.clone());
-            vector_of_strings_representing_raw_target_and_arguments = vector_of_strings_representing_command_line_arguments.iter().skip(1).cloned().collect();
+            vector_of_strings_representing_raw_target_and_arguments = slice_of_strings_representing_command_line_arguments.iter().skip(1).cloned().collect();
         } else {
-            vector_of_strings_representing_raw_target_and_arguments = vector_of_strings_representing_command_line_arguments.to_vec();
+            vector_of_strings_representing_raw_target_and_arguments = slice_of_strings_representing_command_line_arguments.to_vec();
         }
     }
     
@@ -47,15 +47,15 @@ pub fn parse_target_executable_and_remaining_arguments_from_cli(
 
 /// 解析绝对唯一的沙箱身份标识 (WINER_ID)
 pub fn resolve_sandbox_identity(
-    vector_of_strings_representing_raw_target_and_arguments: &[String],
-    path_buf_representing_global_config_root: &Path,
+    slice_of_strings_representing_raw_target_and_arguments: &[String],
+    path_slice_representing_global_config_root: &Path,
 ) -> String {
     if let Ok(string_representing_explicit_sandbox_id) = std::env::var("WINER_ID") {
         return string_representing_explicit_sandbox_id;
     } 
     
     // 快速读取全局配置中的 WINER_ID 或 WINEPREFIX
-    let path_buf_representing_global_configuration_file_path = path_buf_representing_global_config_root.join("config.toml");
+    let path_buf_representing_global_configuration_file_path = path_slice_representing_global_config_root.join("config.toml");
     let hash_map_representing_global_configuration_keys_and_values = crate::configuration_management::parse_simple_flat_toml_file_into_hash_map(&path_buf_representing_global_configuration_file_path);
     
     if let Some(string_representing_global_sandbox_id) = hash_map_representing_global_configuration_keys_and_values.get("WINER_ID") {
@@ -63,13 +63,13 @@ pub fn resolve_sandbox_identity(
     }
     
     // 使用 ConfigurationPyramid 临时实例查询 WINEPREFIX，自动支持环境变量覆盖
-    let temporary_early_stage_configuration_pyramid = crate::core_data_structures::ConfigurationPyramid::new(
+    let configuration_pyramid_representing_early_stage_configuration_layers = crate::core_data_structures::ConfigurationPyramid::new(
         hash_map_representing_global_configuration_keys_and_values,
         std::collections::HashMap::new(),
         std::collections::HashMap::new(),
     );
 
-    let string_representing_wine_prefix_resolved_value = temporary_early_stage_configuration_pyramid.resolve_configuration_value("WINEPREFIX", "");
+    let string_representing_wine_prefix_resolved_value = configuration_pyramid_representing_early_stage_configuration_layers.resolve_configuration_value("WINEPREFIX", "");
     
     if !string_representing_wine_prefix_resolved_value.is_empty() {
         let path_buf_representing_explicit_wine_prefix = fs_absolute_path_secure(Path::new(&string_representing_wine_prefix_resolved_value));
@@ -78,16 +78,16 @@ pub fn resolve_sandbox_identity(
         return format!("{}-{}", string_representing_prefix_slug, string_representing_prefix_hash);
     }
     
-    if !vector_of_strings_representing_raw_target_and_arguments.is_empty() {
+    if !slice_of_strings_representing_raw_target_and_arguments.is_empty() {
         // [极简探测容错] 因为 ID 推导比较早期，为了保证省略 .exe 的参数也能推导一致，做一个最轻量的尝试
-        let string_representing_first_arg = &vector_of_strings_representing_raw_target_and_arguments[0];
-        let path_buf_representing_first_arg = fs_absolute_path_secure(Path::new(string_representing_first_arg));
+        let string_reference_representing_first_target_argument = &slice_of_strings_representing_raw_target_and_arguments[0];
+        let path_buf_representing_resolved_first_target_argument = fs_absolute_path_secure(Path::new(string_reference_representing_first_target_argument));
         
-        let path_buf_representing_final_id_target = if !path_buf_representing_first_arg.exists() && !string_representing_first_arg.to_lowercase().ends_with(".exe") {
-            let path_buf_representing_exe_fallback = fs_absolute_path_secure(Path::new(&format!("{}.exe", string_representing_first_arg)));
-            if path_buf_representing_exe_fallback.exists() { path_buf_representing_exe_fallback } else { path_buf_representing_first_arg }
+        let path_buf_representing_final_id_target = if !path_buf_representing_resolved_first_target_argument.exists() && !string_reference_representing_first_target_argument.to_lowercase().ends_with(".exe") {
+            let path_buf_representing_exe_fallback = fs_absolute_path_secure(Path::new(&format!("{}.exe", string_reference_representing_first_target_argument)));
+            if path_buf_representing_exe_fallback.exists() { path_buf_representing_exe_fallback } else { path_buf_representing_resolved_first_target_argument }
         } else {
-            path_buf_representing_first_arg
+            path_buf_representing_resolved_first_target_argument
         };
 
         let string_representing_executable_slug = generate_slug_from_absolute_filesystem_path(&path_buf_representing_final_id_target);
@@ -107,9 +107,9 @@ pub fn resolve_sandbox_identity(
 /// 架构优化：优先在传入的“激活引擎目录”中搜索，从而建立一个专属于当前 Runner 的轻量级虚拟 PATH。
 fn probe_host_physical_entity(
     string_slice_representing_raw_argument: &str,
-    option_representing_active_engine_bin_dir: Option<&Path>,
+    option_representing_active_wine_engine_binary_directory: Option<&Path>,
 ) -> Option<PathBuf> {
-    let array_of_strings_representing_candidate_names = if string_slice_representing_raw_argument.to_lowercase().ends_with(".exe") 
+    let vector_of_strings_representing_candidate_physical_entity_names = if string_slice_representing_raw_argument.to_lowercase().ends_with(".exe")
         || string_slice_representing_raw_argument.to_lowercase().ends_with(".bat") 
         || string_slice_representing_raw_argument.to_lowercase().ends_with(".msi") 
     {
@@ -119,37 +119,37 @@ fn probe_host_physical_entity(
         vec![string_slice_representing_raw_argument.to_string(), format!("{}.exe", string_slice_representing_raw_argument)]
     };
 
-    for string_representing_candidate_name in array_of_strings_representing_candidate_names {
+    for string_representing_candidate_name in vector_of_strings_representing_candidate_physical_entity_names {
         // 1. 显式路径探测（带正反斜杠）
         if string_representing_candidate_name.contains('/') || string_representing_candidate_name.contains('\\') || string_representing_candidate_name.starts_with("~") {
-            let path_buf_representing_candidate = fs_absolute_path_secure(Path::new(&string_representing_candidate_name));
-            if path_buf_representing_candidate.exists() && path_buf_representing_candidate.is_file() {
-                return Some(path_buf_representing_candidate);
+            let path_buf_representing_candidate_physical_entity = fs_absolute_path_secure(Path::new(&string_representing_candidate_name));
+            if path_buf_representing_candidate_physical_entity.exists() && path_buf_representing_candidate_physical_entity.is_file() {
+                return Some(path_buf_representing_candidate_physical_entity);
             }
         } else {
             // 2. 优先搜寻当前激活引擎的 bin 目录
-            if let Some(path_slice_representing_engine_bin_dir) = option_representing_active_engine_bin_dir {
-                let path_buf_representing_candidate = path_slice_representing_engine_bin_dir.join(&string_representing_candidate_name);
-                if path_buf_representing_candidate.exists() && path_buf_representing_candidate.is_file() {
-                    return Some(fs_absolute_path_secure(&path_buf_representing_candidate));
+            if let Some(path_slice_representing_active_wine_engine_binary_directory) = option_representing_active_wine_engine_binary_directory {
+                let path_buf_representing_candidate_physical_entity = path_slice_representing_active_wine_engine_binary_directory.join(&string_representing_candidate_name);
+                if path_buf_representing_candidate_physical_entity.exists() && path_buf_representing_candidate_physical_entity.is_file() {
+                    return Some(fs_absolute_path_secure(&path_buf_representing_candidate_physical_entity));
                 }
             }
 
             // 3. 宿主 Linux PATH 物理搜寻
-            if let Ok(string_representing_env_path) = std::env::var("PATH") {
-                for string_slice_representing_directory in string_representing_env_path.split(':') {
-                    let path_buf_representing_candidate = Path::new(string_slice_representing_directory).join(&string_representing_candidate_name);
-                    if path_buf_representing_candidate.exists() && path_buf_representing_candidate.is_file() {
-                        return Some(fs_absolute_path_secure(&path_buf_representing_candidate));
+            if let Ok(string_representing_host_path_environment_variable) = std::env::var("PATH") {
+                for string_slice_representing_directory in string_representing_host_path_environment_variable.split(':') {
+                    let path_buf_representing_candidate_physical_entity = Path::new(string_slice_representing_directory).join(&string_representing_candidate_name);
+                    if path_buf_representing_candidate_physical_entity.exists() && path_buf_representing_candidate_physical_entity.is_file() {
+                        return Some(fs_absolute_path_secure(&path_buf_representing_candidate_physical_entity));
                     }
                 }
             }
 
             // 4. 当前工作目录 (CWD) 保底物理探测
-            if let Ok(path_buf_representing_cwd) = std::env::current_dir() {
-                let path_buf_representing_candidate = path_buf_representing_cwd.join(&string_representing_candidate_name);
-                if path_buf_representing_candidate.exists() && path_buf_representing_candidate.is_file() {
-                    return Some(fs_absolute_path_secure(&path_buf_representing_candidate));
+            if let Ok(path_buf_representing_host_current_working_directory) = std::env::current_dir() {
+                let path_buf_representing_candidate_physical_entity = path_buf_representing_host_current_working_directory.join(&string_representing_candidate_name);
+                if path_buf_representing_candidate_physical_entity.exists() && path_buf_representing_candidate_physical_entity.is_file() {
+                    return Some(fs_absolute_path_secure(&path_buf_representing_candidate_physical_entity));
                 }
             }
         }
@@ -161,37 +161,37 @@ fn probe_host_physical_entity(
 /// 不搜索 PATH，不搜索 Runner 目录，不补全扩展名。
 /// 裸文件名及 Windows 路径始终交由 Wine 自行解释。
 fn resolve_secondary_resource_path(
-    raw_argument: &str,
-    current_directory: &Path,
-    home_directory: Option<&Path>,
+    string_slice_representing_original_resource_argument: &str,
+    path_slice_representing_host_current_directory: &Path,
+    option_representing_host_home_directory: Option<&Path>,
 ) -> Option<PathBuf> {
-    if !raw_argument.contains("/")
-        || raw_argument.contains(char::from(92))
-        || raw_argument.contains(":")
-        || raw_argument.starts_with("-")
+    if !string_slice_representing_original_resource_argument.contains("/")
+        || string_slice_representing_original_resource_argument.contains(char::from(92))
+        || string_slice_representing_original_resource_argument.contains(":")
+        || string_slice_representing_original_resource_argument.starts_with("-")
     {
         return None;
     }
 
-    let path = Path::new(raw_argument);
+    let path_slice_representing_raw_resource_path = Path::new(string_slice_representing_original_resource_argument);
 
-    let candidate = if raw_argument.starts_with("~/") {
-        home_directory?.join(path.strip_prefix("~").ok()?)
-    } else if raw_argument.starts_with("~") {
+    let path_buf_representing_candidate_host_resource_path = if string_slice_representing_original_resource_argument.starts_with("~/") {
+        option_representing_host_home_directory?.join(path_slice_representing_raw_resource_path.strip_prefix("~").ok()?)
+    } else if string_slice_representing_original_resource_argument.starts_with("~") {
         return None;
-    } else if path.is_absolute() {
-        path.to_path_buf()
+    } else if path_slice_representing_raw_resource_path.is_absolute() {
+        path_slice_representing_raw_resource_path.to_path_buf()
     } else {
-        current_directory.join(path)
+        path_slice_representing_host_current_directory.join(path_slice_representing_raw_resource_path)
     };
 
-    let canonical_path = std::fs::canonicalize(candidate).ok()?;
+    let path_buf_representing_canonicalized_host_resource_file = std::fs::canonicalize(path_buf_representing_candidate_host_resource_path).ok()?;
 
-    if !std::fs::metadata(&canonical_path).ok()?.is_file() {
+    if !std::fs::metadata(&path_buf_representing_canonicalized_host_resource_file).ok()?.is_file() {
         return None;
     }
 
-    Some(canonical_path)
+    Some(path_buf_representing_canonicalized_host_resource_file)
 }
 
 /// 从已经完成结构调整的参数集合中统一发现次级物理资源。
@@ -245,60 +245,60 @@ fn discover_secondary_resources_from_argument_collections(
 }
 
 /// 检查宿主物理文件是否具备基本执行条件，并返回规范化路径。
-fn probe_engine_executable(path: &Path) -> Option<PathBuf> {
+fn probe_engine_executable(path_slice_representing_candidate_wine_engine_executable: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
-    let metadata = std::fs::metadata(path).ok()?;
+    let filesystem_metadata_representing_candidate_engine_file = std::fs::metadata(path_slice_representing_candidate_wine_engine_executable).ok()?;
 
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+    if !filesystem_metadata_representing_candidate_engine_file.is_file() || filesystem_metadata_representing_candidate_engine_file.permissions().mode() & 0o111 == 0 {
         return None;
     }
 
-    std::fs::canonicalize(path).ok()
+    std::fs::canonicalize(path_slice_representing_candidate_wine_engine_executable).ok()
 }
 
 /// 独立的 Wine 引擎探针，不复用 Windows 目标文件发现规则。
 fn resolve_engine_binary_path(
-    raw_entry: &str,
-    search_path: Option<&std::ffi::OsStr>,
-    current_directory: &Path,
-    home_directory: Option<&Path>,
+    string_slice_representing_raw_wine_engine_entry: &str,
+    option_representing_host_path_environment_variable: Option<&std::ffi::OsStr>,
+    path_slice_representing_host_current_directory: &Path,
+    option_representing_host_home_directory: Option<&Path>,
 ) -> Option<PathBuf> {
-    if raw_entry.is_empty() {
+    if string_slice_representing_raw_wine_engine_entry.is_empty() {
         return None;
     }
 
-    let entry = Path::new(raw_entry);
+    let path_slice_representing_raw_wine_engine_entry = Path::new(string_slice_representing_raw_wine_engine_entry);
 
     // 显式路径：不进行 PATH 搜寻。
-    if raw_entry.contains("/") || entry.starts_with("~") {
-        let expanded = if entry.starts_with("~") {
-            home_directory?.join(entry.strip_prefix("~").ok()?)
+    if string_slice_representing_raw_wine_engine_entry.contains("/") || path_slice_representing_raw_wine_engine_entry.starts_with("~") {
+        let path_buf_representing_expanded_wine_engine_path = if path_slice_representing_raw_wine_engine_entry.starts_with("~") {
+            option_representing_host_home_directory?.join(path_slice_representing_raw_wine_engine_entry.strip_prefix("~").ok()?)
         } else {
-            entry.to_path_buf()
+            path_slice_representing_raw_wine_engine_entry.to_path_buf()
         };
 
-        let candidate = if expanded.is_absolute() {
-            expanded
+        let path_buf_representing_candidate_wine_engine_executable = if path_buf_representing_expanded_wine_engine_path.is_absolute() {
+            path_buf_representing_expanded_wine_engine_path
         } else {
-            current_directory.join(expanded)
+            path_slice_representing_host_current_directory.join(path_buf_representing_expanded_wine_engine_path)
         };
 
-        return probe_engine_executable(&candidate);
+        return probe_engine_executable(&path_buf_representing_candidate_wine_engine_executable);
     }
 
     // 裸命令：严格按照 PATH 顺序探测。
-    for directory in std::env::split_paths(search_path?) {
-        let candidate_directory = if directory.is_absolute() {
-            directory
+    for path_buf_representing_directory_from_host_path in std::env::split_paths(option_representing_host_path_environment_variable?) {
+        let path_buf_representing_absolute_engine_search_directory = if path_buf_representing_directory_from_host_path.is_absolute() {
+            path_buf_representing_directory_from_host_path
         } else {
-            current_directory.join(directory)
+            path_slice_representing_host_current_directory.join(path_buf_representing_directory_from_host_path)
         };
 
-        if let Some(binary_path) =
-            probe_engine_executable(&candidate_directory.join(entry))
+        if let Some(path_buf_representing_canonicalized_wine_engine_executable) =
+            probe_engine_executable(&path_buf_representing_absolute_engine_search_directory.join(path_slice_representing_raw_wine_engine_entry))
         {
-            return Some(binary_path);
+            return Some(path_buf_representing_canonicalized_wine_engine_executable);
         }
     }
 
@@ -322,30 +322,30 @@ struct IntermediateScannedArgumentsCollection {
 /// 锚定 CLI 首参数为执行入口，其余参数仅参与资源发现。
 /// 物理探测不得改变原始参数顺序或推导启动器前缀。
 fn collect_cli_target_and_arguments(
-    collection: &mut IntermediateScannedArgumentsCollection,
-    raw_arguments: Vec<String>,
-    active_engine_bin_dir: Option<&Path>,
+    intermediate_scanned_arguments_collection: &mut IntermediateScannedArgumentsCollection,
+    vector_of_strings_representing_raw_target_and_arguments: Vec<String>,
+    option_representing_active_engine_bin_dir: Option<&Path>,
 ) {
-    let mut arguments = raw_arguments.into_iter();
+    let mut iterator_over_raw_target_and_execution_arguments = vector_of_strings_representing_raw_target_and_arguments.into_iter();
 
-    let Some(primary_target) = arguments.next() else {
+    let Some(string_representing_raw_primary_target) = iterator_over_raw_target_and_execution_arguments.next() else {
         return;
     };
 
-    if let Some(physical_path) =
-        probe_host_physical_entity(&primary_target, active_engine_bin_dir)
+    if let Some(path_buf_representing_resolved_primary_target_file) =
+        probe_host_physical_entity(&string_representing_raw_primary_target, option_representing_active_engine_bin_dir)
     {
-        collection.boolean_flag_indicating_primary_target_found = true;
-        collection.option_representing_absolute_path_to_primary_target_executable =
-            Some(physical_path);
+        intermediate_scanned_arguments_collection.boolean_flag_indicating_primary_target_found = true;
+        intermediate_scanned_arguments_collection.option_representing_absolute_path_to_primary_target_executable =
+            Some(path_buf_representing_resolved_primary_target_file);
     }
 
-    collection.option_representing_primary_target_raw_input =
-        Some(primary_target);
+    intermediate_scanned_arguments_collection.option_representing_primary_target_raw_input =
+        Some(string_representing_raw_primary_target);
 
-    collection
+    intermediate_scanned_arguments_collection
         .vector_of_strings_representing_remaining_cli_arguments
-        .extend(arguments);
+        .extend(iterator_over_raw_target_and_execution_arguments);
 }
 
 /// 子步骤 3.1：执行多参数物理探针扫描，基于模式严格互斥原则处理 CLI 与 TOML
@@ -354,9 +354,9 @@ fn scan_and_collect_physical_entities_and_prefixes(
     sandbox_context_representing_runtime_environment: &SandboxContext,
     option_representing_active_engine_bin_dir: Option<&Path>,
 ) -> IntermediateScannedArgumentsCollection {
-    let pyramid = &sandbox_context_representing_runtime_environment.configuration_pyramid_representing_all_layers;
+    let configuration_pyramid_representing_all_layers = &sandbox_context_representing_runtime_environment.configuration_pyramid_representing_all_layers;
 
-    let mut collection = IntermediateScannedArgumentsCollection {
+    let mut intermediate_scanned_arguments_collection = IntermediateScannedArgumentsCollection {
         option_representing_primary_target_raw_input: None,
         option_representing_absolute_path_to_primary_target_executable: None,
         vector_of_strings_representing_launcher_prefix_commands: Vec::new(),
@@ -372,9 +372,9 @@ fn scan_and_collect_physical_entities_and_prefixes(
         // =====================================================================
         
         // 友好提示：检测 TOML/ENV 中是否存在将被绕过的目标配置，若存在则提醒用户
-        let string_representing_ignored_toml_exe_path = pyramid.resolve_configuration_value("WINER_EXE_PATH", "");
-        let string_representing_ignored_toml_exe_pre = pyramid.resolve_configuration_value("WINER_EXE_PRE", "");
-        let string_representing_ignored_toml_exe_args = pyramid.resolve_configuration_value("WINER_EXE_ARGS", "");
+        let string_representing_ignored_toml_exe_path = configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_EXE_PATH", "");
+        let string_representing_ignored_toml_exe_pre = configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_EXE_PRE", "");
+        let string_representing_ignored_toml_exe_args = configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_EXE_ARGS", "");
 
         if !string_representing_ignored_toml_exe_path.is_empty()
             || !string_representing_ignored_toml_exe_pre.is_empty()
@@ -385,7 +385,7 @@ fn scan_and_collect_physical_entities_and_prefixes(
 
         // CLI 首参数是 Wine 执行入口，后续参数不得抢占主目标。
         collect_cli_target_and_arguments(
-            &mut collection,
+            &mut intermediate_scanned_arguments_collection,
             vector_of_strings_representing_raw_target_and_arguments,
             option_representing_active_engine_bin_dir,
         );
@@ -396,66 +396,66 @@ fn scan_and_collect_physical_entities_and_prefixes(
         // =====================================================================
         
         // 1. 锚定主目标 (WINER_EXE_PATH)
-        let string_representing_resolved_exe_path = pyramid.resolve_configuration_value("WINER_EXE_PATH", "");
+        let string_representing_resolved_exe_path = configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_EXE_PATH", "");
         if string_representing_resolved_exe_path.is_empty() {
             eprintln!("[bwrap-winer] CRITICAL ERROR: Target executable could not be resolved from ENV, or TOML configs.");
             std::process::exit(1);
         }
         
-        collection.option_representing_primary_target_raw_input = Some(string_representing_resolved_exe_path.clone());
+        intermediate_scanned_arguments_collection.option_representing_primary_target_raw_input = Some(string_representing_resolved_exe_path.clone());
         if let Some(path_buf_representing_primary_physical_path) = probe_host_physical_entity(&string_representing_resolved_exe_path, option_representing_active_engine_bin_dir) {
-            collection.boolean_flag_indicating_primary_target_found = true;
-            collection.option_representing_absolute_path_to_primary_target_executable = Some(path_buf_representing_primary_physical_path);
+            intermediate_scanned_arguments_collection.boolean_flag_indicating_primary_target_found = true;
+            intermediate_scanned_arguments_collection.option_representing_absolute_path_to_primary_target_executable = Some(path_buf_representing_primary_physical_path);
         }
 
         // 2. 原样收集前缀参数，次级资源发现由后续统一阶段负责。
         let string_representing_resolved_prefix_cmd =
-            pyramid.resolve_configuration_value("WINER_EXE_PRE", "");
+            configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_EXE_PRE", "");
 
-        collection.vector_of_strings_representing_launcher_prefix_commands =
+        intermediate_scanned_arguments_collection.vector_of_strings_representing_launcher_prefix_commands =
             string_representing_resolved_prefix_cmd
                 .split_whitespace()
                 .map(String::from)
                 .collect();
 
         // 3. 收集主目标参数 (WINER_EXE_ARGS)
-        let string_representing_resolved_exe_args = pyramid.resolve_configuration_value("WINER_EXE_ARGS", "");
+        let string_representing_resolved_exe_args = configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_EXE_ARGS", "");
         for string_slice_representing_arg_token in string_representing_resolved_exe_args.split_whitespace() {
             if !string_slice_representing_arg_token.is_empty() {
-                collection.vector_of_strings_representing_remaining_cli_arguments.push(string_slice_representing_arg_token.to_string());
+                intermediate_scanned_arguments_collection.vector_of_strings_representing_remaining_cli_arguments.push(string_slice_representing_arg_token.to_string());
             }
         }
     }
 
-    collection
+    intermediate_scanned_arguments_collection
 }
 
 /// 判断指令是否已经声明 Explorer 或虚拟桌面。
-fn is_virtual_desktop_command(argument: &str) -> bool {
-    let lowercase = argument.to_ascii_lowercase();
+fn is_virtual_desktop_command(string_slice_representing_candidate_wine_command: &str) -> bool {
+    let string_representing_lowercase_wine_command = string_slice_representing_candidate_wine_command.to_ascii_lowercase();
 
-    lowercase == "explorer"
-        || lowercase == "explorer.exe"
-        || lowercase.starts_with("/desktop=")
-        || lowercase.starts_with("-desktop=")
+    string_representing_lowercase_wine_command == "explorer"
+        || string_representing_lowercase_wine_command == "explorer.exe"
+        || string_representing_lowercase_wine_command.starts_with("/desktop=")
+        || string_representing_lowercase_wine_command.starts_with("-desktop=")
 }
 
 /// 在目标分类完成后注入虚拟桌面前缀。
 fn inject_virtual_desktop_prefix_if_configured_and_safe(
-    target: &mut TargetSpecification,
-    desktop_resolution: &str,
+    target_specification_representing_classified_execution: &mut TargetSpecification,
+    string_slice_representing_configured_desktop_resolution: &str,
 ) {
-    if desktop_resolution.is_empty() {
+    if string_slice_representing_configured_desktop_resolution.is_empty() {
         return;
     }
 
-    let prefix_already_contains_desktop = target
+    let boolean_flag_indicating_existing_virtual_desktop_prefix = target_specification_representing_classified_execution
         .vector_of_strings_representing_launcher_prefix_commands
         .iter()
-        .any(|argument| is_virtual_desktop_command(argument));
+        .any(|string_representing_launcher_prefix_argument| is_virtual_desktop_command(string_representing_launcher_prefix_argument));
 
-    let target_is_explorer = match
-        &target.target_category_enum_representing_execution_type
+    let boolean_flag_indicating_primary_target_is_virtual_desktop_command = match
+        &target_specification_representing_classified_execution.target_category_enum_representing_execution_type
     {
         TargetCategory::VirtualWineCommand {
             string_representing_command_name,
@@ -472,30 +472,30 @@ fn inject_virtual_desktop_prefix_if_configured_and_safe(
         _ => false,
     };
 
-    if prefix_already_contains_desktop || target_is_explorer {
+    if boolean_flag_indicating_existing_virtual_desktop_prefix || boolean_flag_indicating_primary_target_is_virtual_desktop_command {
         return;
     }
 
-    let desktop_argument =
-        format!("/desktop=sandbox,{}", desktop_resolution);
+    let string_representing_virtual_desktop_argument =
+        format!("/desktop=sandbox,{}", string_slice_representing_configured_desktop_resolution);
 
-    target.vector_of_strings_representing_launcher_prefix_commands
-        .insert(0, desktop_argument);
+    target_specification_representing_classified_execution.vector_of_strings_representing_launcher_prefix_commands
+        .insert(0, string_representing_virtual_desktop_argument);
 
-    target.vector_of_strings_representing_launcher_prefix_commands
+    target_specification_representing_classified_execution.vector_of_strings_representing_launcher_prefix_commands
         .insert(0, String::from("explorer"));
 }
 
 /// 目标分类：执行 VFS 解引用比对，决算出最终的强类型 TargetCategory 意图分类
 /// 架构回归纯粹：由于探针已经具备引擎优先视野，这里直接恢复最纯粹的原版解引用对比！
 fn disambiguate_target_intent_and_build_specification(
-    mut scanned_collection: IntermediateScannedArgumentsCollection,
+    mut intermediate_scanned_arguments_collection: IntermediateScannedArgumentsCollection,
     path_buf_representing_secured_engine_path: PathBuf,
 ) -> TargetSpecification {
     let target_category_enum_representing_execution_type: TargetCategory;
     
-    if scanned_collection.boolean_flag_indicating_primary_target_found {
-        let path_buf_representing_physical_absolute_path = scanned_collection.option_representing_absolute_path_to_primary_target_executable.clone().unwrap();
+    if intermediate_scanned_arguments_collection.boolean_flag_indicating_primary_target_found {
+        let path_buf_representing_physical_absolute_path = intermediate_scanned_arguments_collection.option_representing_absolute_path_to_primary_target_executable.clone().unwrap();
         
         let mut boolean_flag_indicating_is_wine_multicall_symlink = false;
         
@@ -511,10 +511,10 @@ fn disambiguate_target_intent_and_build_specification(
         if boolean_flag_indicating_is_wine_multicall_symlink {
             // 分支 3A: 确认为 Wine 多路复用工具
             target_category_enum_representing_execution_type = TargetCategory::WineMulticallTool {
-                string_representing_subcommand_name: scanned_collection.option_representing_primary_target_raw_input.clone().unwrap(),
+                string_representing_subcommand_name: intermediate_scanned_arguments_collection.option_representing_primary_target_raw_input.clone().unwrap(),
             };
             // 物理路径重置为空，彻底防范家目录穿透挂载
-            scanned_collection.option_representing_absolute_path_to_primary_target_executable = None;
+            intermediate_scanned_arguments_collection.option_representing_absolute_path_to_primary_target_executable = None;
         } else {
             // 分支 3B: 宿主机外部物理文件
             if check_if_file_is_linux_native_elf(&path_buf_representing_physical_absolute_path) {
@@ -530,8 +530,8 @@ fn disambiguate_target_intent_and_build_specification(
     } else {
         // Mode A 与 Mode B 均已显式锚定执行入口。
         // 物理探测未命中时，保留原始 Wine 命令。
-        let Some(virtual_command) =
-            scanned_collection.option_representing_primary_target_raw_input.clone()
+        let Some(string_representing_raw_virtual_wine_command) =
+            intermediate_scanned_arguments_collection.option_representing_primary_target_raw_input.clone()
         else {
             eprintln!(
                 "[bwrap-winer] CRITICAL ERROR: Execution pipeline failed to establish any target command."
@@ -541,55 +541,55 @@ fn disambiguate_target_intent_and_build_specification(
 
         target_category_enum_representing_execution_type =
             TargetCategory::VirtualWineCommand {
-                string_representing_command_name: virtual_command,
+                string_representing_command_name: string_representing_raw_virtual_wine_command,
             };
     }
 
     TargetSpecification {
-        string_representing_raw_user_input_target: scanned_collection.option_representing_primary_target_raw_input.unwrap(),
-        option_representing_absolute_path_to_primary_target_executable: scanned_collection.option_representing_absolute_path_to_primary_target_executable,
-        vector_of_strings_representing_launcher_prefix_commands: scanned_collection.vector_of_strings_representing_launcher_prefix_commands,
+        string_representing_raw_user_input_target: intermediate_scanned_arguments_collection.option_representing_primary_target_raw_input.unwrap(),
+        option_representing_absolute_path_to_primary_target_executable: intermediate_scanned_arguments_collection.option_representing_absolute_path_to_primary_target_executable,
+        vector_of_strings_representing_launcher_prefix_commands: intermediate_scanned_arguments_collection.vector_of_strings_representing_launcher_prefix_commands,
         vector_of_discovered_secondary_resources: Vec::new(),
         target_category_enum_representing_execution_type,
-        vector_of_strings_representing_remaining_cli_arguments: scanned_collection.vector_of_strings_representing_remaining_cli_arguments,
+        vector_of_strings_representing_remaining_cli_arguments: intermediate_scanned_arguments_collection.vector_of_strings_representing_remaining_cli_arguments,
     }
 }
 
 /// 判断规范化后的入口是否已被基础只读文件系统覆盖。
-fn is_engine_covered_by_base_filesystem(binary_path: &Path) -> bool {
+fn is_engine_covered_by_base_filesystem(path_slice_representing_canonicalized_wine_engine_executable: &Path) -> bool {
     [
         "/usr", "/etc", "/sys", "/proc",
         "/bin", "/sbin", "/lib", "/lib64",
-    ].iter().any(|root| binary_path.starts_with(Path::new(root)))
+    ].iter().any(|string_slice_representing_base_filesystem_root| path_slice_representing_canonicalized_wine_engine_executable.starts_with(Path::new(string_slice_representing_base_filesystem_root)))
 }
 
 /// 检查目录结构证据，拒绝指向 Runner 外部的符号链接。
-fn is_contained_runner_directory(path: &Path, runner_root: &Path) -> bool {
-    std::fs::canonicalize(path)
-        .map(|resolved| resolved.is_dir() && resolved.starts_with(runner_root))
+fn is_contained_runner_directory(path_slice_representing_candidate_runner_directory: &Path, path_slice_representing_runner_root_directory: &Path) -> bool {
+    std::fs::canonicalize(path_slice_representing_candidate_runner_directory)
+        .map(|path_buf_representing_canonicalized_candidate_directory| path_buf_representing_canonicalized_candidate_directory.is_dir() && path_buf_representing_canonicalized_candidate_directory.starts_with(path_slice_representing_runner_root_directory))
         .unwrap_or(false)
 }
 
 /// 判断推导出的目录是否具备独立 Wine Runner 的基本结构。
 fn has_independent_runner_layout(
-    binary_path: &Path,
-    runner_root: &Path,
+    path_slice_representing_canonicalized_wine_engine_executable: &Path,
+    path_slice_representing_runner_root_directory: &Path,
 ) -> bool {
-    if !binary_path.starts_with(runner_root) {
+    if !path_slice_representing_canonicalized_wine_engine_executable.starts_with(path_slice_representing_runner_root_directory) {
         return false;
     }
 
-    let Some(binary_directory) = binary_path.parent() else {
+    let Some(path_slice_representing_wine_engine_parent_directory) = path_slice_representing_canonicalized_wine_engine_executable.parent() else {
         return false;
     };
 
-    let Some(wineserver) =
-        probe_engine_executable(&binary_directory.join("wineserver"))
+    let Some(path_buf_representing_canonicalized_wineserver_executable) =
+        probe_engine_executable(&path_slice_representing_wine_engine_parent_directory.join("wineserver"))
     else {
         return false;
     };
 
-    if !wineserver.starts_with(runner_root) || wineserver == binary_path {
+    if !path_buf_representing_canonicalized_wineserver_executable.starts_with(path_slice_representing_runner_root_directory) || path_buf_representing_canonicalized_wineserver_executable == path_slice_representing_canonicalized_wine_engine_executable {
         return false;
     }
 
@@ -598,39 +598,39 @@ fn has_independent_runner_layout(
         "lib64/wine",
         "files/lib/wine",
         "files/lib64/wine",
-    ].iter().any(|relative| {
+    ].iter().any(|string_slice_representing_relative_runner_library_directory| {
         is_contained_runner_directory(
-            &runner_root.join(relative),
-            runner_root,
+            &path_slice_representing_runner_root_directory.join(string_slice_representing_relative_runner_library_directory),
+            path_slice_representing_runner_root_directory,
         )
     })
 }
 
 /// 将入口位置、Runner 结构与自动挂载授权统一结算。
 fn resolve_wine_engine_access_policy(
-    binary_path: &Path,
-    host_home: &Path,
+    path_slice_representing_canonicalized_wine_engine_executable: &Path,
+    path_slice_representing_host_home_directory: &Path,
 ) -> WineEngineAccessPolicy {
-    if is_engine_covered_by_base_filesystem(binary_path) {
+    if is_engine_covered_by_base_filesystem(path_slice_representing_canonicalized_wine_engine_executable) {
         return WineEngineAccessPolicy::BaseFilesystem;
     }
 
-    if let Some(runner_root) =
-        resolve_wine_runner_root_directory_from_binary_path(binary_path)
+    if let Some(path_buf_representing_inferred_runner_root_directory) =
+        resolve_wine_runner_root_directory_from_binary_path(path_slice_representing_canonicalized_wine_engine_executable)
     {
-        let prohibited =
+        let boolean_flag_indicating_prohibited_runner_root_directory =
             crate::sandbox_mount_pipeline::
                 determine_if_path_is_prohibited_shared_system_directory(
-                    &runner_root,
-                    host_home,
+                    &path_buf_representing_inferred_runner_root_directory,
+                    path_slice_representing_host_home_directory,
                 );
 
         // 禁止将宿主 HOME 的祖先目录识别为独立 Runner。
-        if !prohibited
-            && !host_home.starts_with(&runner_root)
-            && has_independent_runner_layout(binary_path, &runner_root)
+        if !boolean_flag_indicating_prohibited_runner_root_directory
+            && !path_slice_representing_host_home_directory.starts_with(&path_buf_representing_inferred_runner_root_directory)
+            && has_independent_runner_layout(path_slice_representing_canonicalized_wine_engine_executable, &path_buf_representing_inferred_runner_root_directory)
         {
-            return WineEngineAccessPolicy::RunnerDirectory(runner_root);
+            return WineEngineAccessPolicy::RunnerDirectory(path_buf_representing_inferred_runner_root_directory);
         }
     }
 
@@ -639,51 +639,51 @@ fn resolve_wine_engine_access_policy(
 
 /// 统一结算 Wine 入口，后续阶段不再重复选择引擎。
 pub fn resolve_wine_engine(
-    context: &SandboxContext,
-    cli_wine_path: &Option<String>,
+    sandbox_context_representing_runtime_environment: &SandboxContext,
+    option_representing_cli_custom_wine_path: &Option<String>,
 ) -> ResolvedWineEngine {
-    let raw_entry = cli_wine_path.clone().unwrap_or_else(|| {
-        context.configuration_pyramid_representing_all_layers
+    let string_representing_raw_wine_engine_entry = option_representing_cli_custom_wine_path.clone().unwrap_or_else(|| {
+        sandbox_context_representing_runtime_environment.configuration_pyramid_representing_all_layers
             .resolve_configuration_value("WINER_WINE_PATH", "wine")
     });
 
-    if raw_entry.is_empty() {
+    if string_representing_raw_wine_engine_entry.is_empty() {
         eprintln!("[bwrap-winer] CRITICAL ERROR: Wine entry is empty.");
         std::process::exit(1);
     }
 
-    let search_path = std::env::var_os("PATH");
-    let home_directory = std::env::var_os("HOME").map(PathBuf::from);
+    let option_representing_host_path_environment_variable = std::env::var_os("PATH");
+    let option_representing_host_home_directory = std::env::var_os("HOME").map(PathBuf::from);
 
-    let current_directory = std::env::current_dir().unwrap_or_else(|error| {
+    let path_buf_representing_host_current_directory = std::env::current_dir().unwrap_or_else(|error_representing_failed_current_directory_resolution| {
         eprintln!(
             "[bwrap-winer] CRITICAL ERROR: Cannot resolve working directory: {}",
-            error
+            error_representing_failed_current_directory_resolution
         );
         std::process::exit(1);
     });
 
-    let binary_path = resolve_engine_binary_path(
-        &raw_entry,
-        search_path.as_deref(),
-        &current_directory,
-        home_directory.as_deref(),
+    let path_buf_representing_canonicalized_wine_engine_executable = resolve_engine_binary_path(
+        &string_representing_raw_wine_engine_entry,
+        option_representing_host_path_environment_variable.as_deref(),
+        &path_buf_representing_host_current_directory,
+        option_representing_host_home_directory.as_deref(),
     ).unwrap_or_else(|| {
         eprintln!(
             "[bwrap-winer] CRITICAL ERROR: Wine entry {:?} was not found or is not executable.",
-            raw_entry
+            string_representing_raw_wine_engine_entry
         );
         std::process::exit(1);
     });
 
-    let access_policy = resolve_wine_engine_access_policy(
-        &binary_path,
-        &context.path_buf_representing_host_home_directory,
+    let wine_engine_access_policy_representing_automatic_filesystem_authorization = resolve_wine_engine_access_policy(
+        &path_buf_representing_canonicalized_wine_engine_executable,
+        &sandbox_context_representing_runtime_environment.path_buf_representing_host_home_directory,
     );
 
     ResolvedWineEngine {
-        binary_path,
-        access_policy,
+        path_buf_representing_canonicalized_wine_engine_executable,
+        wine_engine_access_policy_representing_automatic_filesystem_authorization,
     }
 }
 
@@ -691,43 +691,43 @@ pub fn resolve_wine_engine(
 pub fn resolve_target_executable_and_validate_via_multi_arg_scanner(
     vector_of_strings_representing_raw_target_and_arguments: Vec<String>,
     sandbox_context_representing_runtime_environment: &SandboxContext,
-    resolved_wine_engine: &ResolvedWineEngine,
+    resolved_wine_engine_representing_selected_execution_engine: &ResolvedWineEngine,
 ) -> TargetSpecification {
     let path_buf_representing_secured_engine_path =
-        resolved_wine_engine.binary_path.clone();
+        resolved_wine_engine_representing_selected_execution_engine.path_buf_representing_canonicalized_wine_engine_executable.clone();
     let option_representing_active_engine_bin_dir =
         path_buf_representing_secured_engine_path.parent();
 
     // 步骤 1：扫描 (已融入 CLI 覆盖 vs TOML 默认的严格互斥)
-    let scanned_collection = scan_and_collect_physical_entities_and_prefixes(
+    let intermediate_scanned_arguments_collection = scan_and_collect_physical_entities_and_prefixes(
         vector_of_strings_representing_raw_target_and_arguments,
         sandbox_context_representing_runtime_environment,
         option_representing_active_engine_bin_dir,
     );
 
     // 步骤 2：完成目标分类，明确主目标与参数边界。
-    let mut target = disambiguate_target_intent_and_build_specification(
-        scanned_collection,
+    let mut target_specification_representing_classified_execution = disambiguate_target_intent_and_build_specification(
+        intermediate_scanned_arguments_collection,
         path_buf_representing_secured_engine_path,
     );
 
     // 步骤 3：仅对已结算的目标实体注入虚拟桌面前缀。
-    let desktop_resolution = sandbox_context_representing_runtime_environment
+    let string_representing_configured_desktop_resolution = sandbox_context_representing_runtime_environment
         .configuration_pyramid_representing_all_layers
         .resolve_configuration_value("WINER_DESKTOP", "");
 
     inject_virtual_desktop_prefix_if_configured_and_safe(
-        &mut target,
-        &desktop_resolution,
+        &mut target_specification_representing_classified_execution,
+        &string_representing_configured_desktop_resolution,
     );
 
     // 步骤 4：参数结构已经稳定，统一发现次级物理资源。
     match std::env::current_dir() {
         Ok(path_buf_representing_host_current_directory) => {
-            target.vector_of_discovered_secondary_resources =
+            target_specification_representing_classified_execution.vector_of_discovered_secondary_resources =
                 discover_secondary_resources_from_argument_collections(
-                    &target.vector_of_strings_representing_launcher_prefix_commands,
-                    &target.vector_of_strings_representing_remaining_cli_arguments,
+                    &target_specification_representing_classified_execution.vector_of_strings_representing_launcher_prefix_commands,
+                    &target_specification_representing_classified_execution.vector_of_strings_representing_remaining_cli_arguments,
                     &path_buf_representing_host_current_directory,
                     Some(
                         &sandbox_context_representing_runtime_environment
@@ -736,15 +736,15 @@ pub fn resolve_target_executable_and_validate_via_multi_arg_scanner(
                 );
         }
 
-        Err(error) => {
+        Err(error_representing_failed_current_directory_resolution) => {
             eprintln!(
                 "[bwrap-winer] WARNING: Cannot establish host current directory for secondary resource discovery: {}.",
-                error,
+                error_representing_failed_current_directory_resolution,
             );
         }
     }
 
-    target
+    target_specification_representing_classified_execution
 }
 
 // ==========================================

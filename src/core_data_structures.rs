@@ -125,8 +125,8 @@ pub enum WineEngineAccessPolicy {
 
 /// 已完成路径与访问策略结算的 Wine 引擎。
 pub struct ResolvedWineEngine {
-    pub binary_path: PathBuf,
-    pub access_policy: WineEngineAccessPolicy,
+    pub path_buf_representing_canonicalized_wine_engine_executable: PathBuf,
+    pub wine_engine_access_policy_representing_automatic_filesystem_authorization: WineEngineAccessPolicy,
 }
 
 /// 挂载规格的授权来源，用于明确区分不同文件系统访问授权。
@@ -175,7 +175,7 @@ pub struct ResolvedContainerPathBacking {
 /// 按优先级从低到高进行覆盖合并，查询效率为 O(1)。
 pub struct ConfigurationPyramid {
     // 私有字段，外部无法直接访问，保护了封装性
-    merged_configuration_map: HashMap<String, String>,
+    hash_map_representing_merged_configuration_layers: HashMap<String, String>,
 }
 
 impl ConfigurationPyramid {
@@ -194,38 +194,38 @@ impl ConfigurationPyramid {
         hash_map_representing_user_config: HashMap<String, String>,
         hash_map_representing_local_config: HashMap<String, String>,
     ) -> Self {
-        let mut merged_configuration_map = HashMap::new();
+        let mut hash_map_representing_merged_configuration_layers = HashMap::new();
 
         // 优先级 4: 全局配置 (最低优先级)
-        merged_configuration_map.extend(hash_map_representing_global_config);
+        hash_map_representing_merged_configuration_layers.extend(hash_map_representing_global_config);
         // 优先级 3: 用户配置
-        merged_configuration_map.extend(hash_map_representing_user_config);
+        hash_map_representing_merged_configuration_layers.extend(hash_map_representing_user_config);
         // 优先级 2: 沙箱局部配置
-        merged_configuration_map.extend(hash_map_representing_local_config);
+        hash_map_representing_merged_configuration_layers.extend(hash_map_representing_local_config);
 
         // 优先级 1: 环境变量 (最高优先级)
         for (string_representing_env_key, string_representing_env_value) in std::env::vars() {
             if string_representing_env_key.starts_with("WINER_") || string_representing_env_key == "WINEPREFIX" {
-                merged_configuration_map.insert(string_representing_env_key, string_representing_env_value);
+                hash_map_representing_merged_configuration_layers.insert(string_representing_env_key, string_representing_env_value);
             }
         }
 
-        ConfigurationPyramid { merged_configuration_map }
+        ConfigurationPyramid { hash_map_representing_merged_configuration_layers }
     }
 
     /// O(1) 极速查询，并统一在此处处理波浪号展开
     pub fn resolve_configuration_value(&self, string_slice_representing_variable_key: &str, string_slice_representing_hardcoded_default_value: &str) -> String {
-        let string_representing_raw_value = self.merged_configuration_map
+        let string_representing_raw_configuration_value = self.hash_map_representing_merged_configuration_layers
             .get(string_slice_representing_variable_key)
             .cloned()
             .unwrap_or_else(|| string_slice_representing_hardcoded_default_value.to_string());
             
-        crate::file_system_utilities::expand_tilde_in_configuration_value(string_representing_raw_value)
+        crate::file_system_utilities::expand_tilde_in_configuration_value(string_representing_raw_configuration_value)
     }
 
     /// 暴露所有需要注入到沙箱内部的环境变量键名
     pub fn get_all_configuration_keys(&self) -> Vec<String> {
-        self.merged_configuration_map.keys().cloned().collect()
+        self.hash_map_representing_merged_configuration_layers.keys().cloned().collect()
     }
 }
 
@@ -273,7 +273,7 @@ mod automatic_filesystem_penetration_depth_tests {
         }
 
         let pyramid = ConfigurationPyramid {
-            merged_configuration_map: configuration,
+            hash_map_representing_merged_configuration_layers: configuration,
         };
 
         pyramid.resolve_automatic_filesystem_penetration_depth()

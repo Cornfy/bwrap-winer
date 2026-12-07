@@ -21,7 +21,7 @@ fn build_ephemeral_execution_plan_for_external_physical_primary_target(
     let path_buf_representing_ephemeral_runtime_directory_inside_sandbox =
         Path::new(ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX).to_path_buf();
 
-    let os_string_slice_representing_primary_target_filename =
+    let os_str_representing_primary_target_filename =
         path_slice_representing_host_absolute_path_to_primary_target_executable
             .file_name()
             .unwrap_or_else(|| {
@@ -33,7 +33,7 @@ fn build_ephemeral_execution_plan_for_external_physical_primary_target(
 
     let path_buf_representing_relocated_primary_target_inside_sandbox =
         path_buf_representing_ephemeral_runtime_directory_inside_sandbox
-            .join(os_string_slice_representing_primary_target_filename);
+            .join(os_str_representing_primary_target_filename);
 
     PrimaryTargetExecutionPlan {
         option_representing_host_absolute_path_to_primary_target_executable: Some(
@@ -73,7 +73,7 @@ pub fn resolve_primary_target_execution_plan(
     sandbox_context_representing_runtime_environment: &SandboxContext,
     target_specification_representing_validated_execution: &TargetSpecification,
 ) -> PrimaryTargetExecutionPlan {
-    let unsigned_integer_representing_penetrate_depth =
+    let unsigned_integer_representing_automatic_filesystem_penetration_depth =
         sandbox_context_representing_runtime_environment
             .configuration_pyramid_representing_all_layers
             .resolve_automatic_filesystem_penetration_depth();
@@ -81,7 +81,7 @@ pub fn resolve_primary_target_execution_plan(
     build_primary_target_execution_plan_with_resolved_penetration_depth(
         sandbox_context_representing_runtime_environment,
         target_specification_representing_validated_execution,
-        unsigned_integer_representing_penetrate_depth,
+        unsigned_integer_representing_automatic_filesystem_penetration_depth,
     )
 }
 
@@ -89,9 +89,9 @@ pub fn resolve_primary_target_execution_plan(
 fn build_primary_target_execution_plan_with_resolved_penetration_depth(
     sandbox_context_representing_runtime_environment: &SandboxContext,
     target_specification_representing_validated_execution: &TargetSpecification,
-    unsigned_integer_representing_penetrate_depth: usize,
+    unsigned_integer_representing_automatic_filesystem_penetration_depth: usize,
 ) -> PrimaryTargetExecutionPlan {
-    let path_buf_representing_canonicalized_sandbox_home = fs_absolute_path_secure(
+    let path_buf_representing_canonicalized_physical_sandbox_home_directory = fs_absolute_path_secure(
         &sandbox_context_representing_runtime_environment
             .path_buf_representing_sandbox_home_directory,
     );
@@ -113,7 +113,7 @@ fn build_primary_target_execution_plan_with_resolved_penetration_depth(
             let path_buf_representing_primary_target_inside_sandbox =
                 if let Ok(path_slice_representing_relative_subpath) =
                     path_buf_representing_canonicalized_host_primary_target
-                        .strip_prefix(&path_buf_representing_canonicalized_sandbox_home)
+                        .strip_prefix(&path_buf_representing_canonicalized_physical_sandbox_home_directory)
                 {
                     path_slice_representing_virtual_home_directory_inside_sandbox
                         .join(path_slice_representing_relative_subpath)
@@ -129,25 +129,25 @@ fn build_primary_target_execution_plan_with_resolved_penetration_depth(
 
             // 零穿透模式仅重定位沙箱外部的物理主目标。
             // 沙箱内部已有程序继续使用持久化 HOME 投影。
-            if unsigned_integer_representing_penetrate_depth == 0
+            if unsigned_integer_representing_automatic_filesystem_penetration_depth == 0
                 && !path_buf_representing_canonicalized_host_primary_target
-                    .starts_with(&path_buf_representing_canonicalized_sandbox_home)
+                    .starts_with(&path_buf_representing_canonicalized_physical_sandbox_home_directory)
             {
                 return build_ephemeral_execution_plan_for_external_physical_primary_target(
                     &path_buf_representing_canonicalized_host_primary_target,
                 );
             }
 
-            let path_buf_representing_canonicalized_host_home = fs_absolute_path_secure(
+            let path_buf_representing_canonicalized_host_home_directory = fs_absolute_path_secure(
                 path_slice_representing_virtual_home_directory_inside_sandbox,
             );
 
             let option_representing_automatic_mount_specification_for_primary_target =
                 resolve_automatic_resource_mount(
                     &path_buf_representing_canonicalized_host_primary_target,
-                    unsigned_integer_representing_penetrate_depth,
-                    &path_buf_representing_canonicalized_host_home,
-                    &path_buf_representing_canonicalized_sandbox_home,
+                    unsigned_integer_representing_automatic_filesystem_penetration_depth,
+                    &path_buf_representing_canonicalized_host_home_directory,
+                    &path_buf_representing_canonicalized_physical_sandbox_home_directory,
                     false,
                     MountSpecificationOrigin::PrimaryTargetAutomaticPenetration,
                 );
@@ -215,7 +215,7 @@ fn build_execution_plan_for_nonphysical_primary_target(
 /// 此函数仅建立词法路径映射，不模拟内核符号链接解析。
 pub(crate) fn resolve_effective_container_path_backing(
     path_slice_representing_container_path: &Path,
-    path_slice_representing_canonicalized_sandbox_home: &Path,
+    path_slice_representing_canonicalized_physical_sandbox_home_directory: &Path,
     path_slice_representing_virtual_home_directory_inside_sandbox: &Path,
     slice_of_verified_mount_specifications: &[MountSpecification],
 ) -> Option<crate::core_data_structures::ResolvedContainerPathBacking> {
@@ -225,12 +225,12 @@ pub(crate) fn resolve_effective_container_path_backing(
         return None;
     }
 
-    for mount_specification in
+    for mount_specification_representing_candidate_effective_path_mapping in
         slice_of_verified_mount_specifications.iter().rev()
     {
         let Ok(path_slice_representing_relative_subpath) =
             path_slice_representing_container_path.strip_prefix(
-                &mount_specification
+                &mount_specification_representing_candidate_effective_path_mapping
                     .path_buf_representing_container_destination,
             )
         else {
@@ -242,20 +242,20 @@ pub(crate) fn resolve_effective_container_path_backing(
                 .as_os_str()
                 .is_empty()
             {
-                mount_specification
+                mount_specification_representing_candidate_effective_path_mapping
                     .path_buf_representing_host_source
                     .clone()
             } else {
                 // 文件级挂载不能为其子路径提供目录映射。
                 // 一旦命中覆盖层，不允许继续回退到较早的挂载。
-                if !mount_specification
+                if !mount_specification_representing_candidate_effective_path_mapping
                     .path_buf_representing_host_source
                     .is_dir()
                 {
                     return None;
                 }
 
-                mount_specification
+                mount_specification_representing_candidate_effective_path_mapping
                     .path_buf_representing_host_source
                     .join(path_slice_representing_relative_subpath)
             };
@@ -264,11 +264,11 @@ pub(crate) fn resolve_effective_container_path_backing(
             path_buf_representing_effective_host_source,
 
             boolean_flag_indicating_effective_mount_readonly:
-                mount_specification.boolean_flag_indicating_readonly,
+                mount_specification_representing_candidate_effective_path_mapping.boolean_flag_indicating_readonly,
 
             option_representing_effective_mount_authorization_origin:
                 Some(
-                    mount_specification
+                    mount_specification_representing_candidate_effective_path_mapping
                         .mount_specification_origin_representing_authorization_source,
                 ),
         });
@@ -282,7 +282,7 @@ pub(crate) fn resolve_effective_container_path_backing(
     {
         return Some(ResolvedContainerPathBacking {
             path_buf_representing_effective_host_source:
-                path_slice_representing_canonicalized_sandbox_home
+                path_slice_representing_canonicalized_physical_sandbox_home_directory
                     .join(path_slice_representing_relative_subpath),
 
             boolean_flag_indicating_effective_mount_readonly: false,
@@ -331,14 +331,14 @@ fn validate_required_container_path_backing(
     path_slice_representing_expected_host_source: &Path,
     path_slice_representing_container_path: &Path,
     option_representing_required_readonly_state: Option<bool>,
-    path_slice_representing_canonicalized_sandbox_home: &Path,
-    path_slice_representing_virtual_home: &Path,
+    path_slice_representing_canonicalized_physical_sandbox_home_directory: &Path,
+    path_slice_representing_virtual_home_directory_inside_sandbox: &Path,
     slice_of_verified_mount_specifications: &[MountSpecification],
 ) -> Result<(), String> {
-    let resolved_backing = resolve_effective_container_path_backing(
+    let resolved_container_path_backing_representing_effective_host_mapping = resolve_effective_container_path_backing(
         path_slice_representing_container_path,
-        path_slice_representing_canonicalized_sandbox_home,
-        path_slice_representing_virtual_home,
+        path_slice_representing_canonicalized_physical_sandbox_home_directory,
+        path_slice_representing_virtual_home_directory_inside_sandbox,
         slice_of_verified_mount_specifications,
     )
     .ok_or_else(|| {
@@ -349,7 +349,7 @@ fn validate_required_container_path_backing(
         )
     })?;
 
-    if resolved_backing.path_buf_representing_effective_host_source
+    if resolved_container_path_backing_representing_effective_host_mapping.path_buf_representing_effective_host_source
         != path_slice_representing_expected_host_source
     {
         return Err(format!(
@@ -357,23 +357,23 @@ fn validate_required_container_path_backing(
             string_slice_representing_resource_description,
             path_slice_representing_container_path,
             path_slice_representing_expected_host_source,
-            resolved_backing.path_buf_representing_effective_host_source,
-            resolved_backing.option_representing_effective_mount_authorization_origin,
+            resolved_container_path_backing_representing_effective_host_mapping.path_buf_representing_effective_host_source,
+            resolved_container_path_backing_representing_effective_host_mapping.option_representing_effective_mount_authorization_origin,
         ));
     }
 
-    if let Some(required_readonly_state) =
+    if let Some(boolean_flag_representing_required_readonly_state) =
         option_representing_required_readonly_state
     {
-        if resolved_backing.boolean_flag_indicating_effective_mount_readonly
-            != required_readonly_state
+        if resolved_container_path_backing_representing_effective_host_mapping.boolean_flag_indicating_effective_mount_readonly
+            != boolean_flag_representing_required_readonly_state
         {
             return Err(format!(
                 "{} mount permission mismatch at {:?}. Expected readonly: {}. Effective readonly: {}",
                 string_slice_representing_resource_description,
                 path_slice_representing_container_path,
-                required_readonly_state,
-                resolved_backing.boolean_flag_indicating_effective_mount_readonly,
+                boolean_flag_representing_required_readonly_state,
+                resolved_container_path_backing_representing_effective_host_mapping.boolean_flag_indicating_effective_mount_readonly,
             ));
         }
     }
@@ -388,8 +388,8 @@ fn validate_required_directory_mount_consistency(
     path_slice_representing_expected_host_directory: &Path,
     path_slice_representing_container_directory: &Path,
     boolean_flag_representing_required_readonly_state: bool,
-    path_slice_representing_canonicalized_sandbox_home: &Path,
-    path_slice_representing_virtual_home: &Path,
+    path_slice_representing_canonicalized_physical_sandbox_home_directory: &Path,
+    path_slice_representing_virtual_home_directory_inside_sandbox: &Path,
     slice_of_verified_mount_specifications: &[MountSpecification],
 ) -> Result<(), String> {
     validate_required_container_path_backing(
@@ -397,38 +397,38 @@ fn validate_required_directory_mount_consistency(
         path_slice_representing_expected_host_directory,
         path_slice_representing_container_directory,
         Some(boolean_flag_representing_required_readonly_state),
-        path_slice_representing_canonicalized_sandbox_home,
-        path_slice_representing_virtual_home,
+        path_slice_representing_canonicalized_physical_sandbox_home_directory,
+        path_slice_representing_virtual_home_directory_inside_sandbox,
         slice_of_verified_mount_specifications,
     )?;
 
-    for mount_specification in slice_of_verified_mount_specifications {
-        let destination =
-            &mount_specification.path_buf_representing_container_destination;
+    for mount_specification_representing_candidate_directory_overlay in slice_of_verified_mount_specifications {
+        let path_buf_representing_container_mount_destination =
+            &mount_specification_representing_candidate_directory_overlay.path_buf_representing_container_destination;
 
-        let Ok(relative_subpath) =
-            destination.strip_prefix(
+        let Ok(path_slice_representing_relative_subpath_within_required_directory) =
+            path_buf_representing_container_mount_destination.strip_prefix(
                 path_slice_representing_container_directory,
             )
         else {
             continue;
         };
 
-        if relative_subpath.as_os_str().is_empty() {
+        if path_slice_representing_relative_subpath_within_required_directory.as_os_str().is_empty() {
             continue;
         }
 
-        let expected_host_source =
+        let path_buf_representing_expected_host_source_for_nested_mount =
             path_slice_representing_expected_host_directory
-                .join(relative_subpath);
+                .join(path_slice_representing_relative_subpath_within_required_directory);
 
         validate_required_container_path_backing(
             string_slice_representing_resource_description,
-            &expected_host_source,
-            destination,
+            &path_buf_representing_expected_host_source_for_nested_mount,
+            path_buf_representing_container_mount_destination,
             Some(boolean_flag_representing_required_readonly_state),
-            path_slice_representing_canonicalized_sandbox_home,
-            path_slice_representing_virtual_home,
+            path_slice_representing_canonicalized_physical_sandbox_home_directory,
+            path_slice_representing_virtual_home_directory_inside_sandbox,
             slice_of_verified_mount_specifications,
         )?;
     }
@@ -441,31 +441,31 @@ pub fn validate_required_execution_resource_consistency(
     sandbox_context_representing_runtime_environment: &SandboxContext,
     primary_target_execution_plan_representing_resolved_sandbox_paths:
         &PrimaryTargetExecutionPlan,
-    resolved_wine_engine: &crate::core_data_structures::ResolvedWineEngine,
+    resolved_wine_engine_representing_selected_execution_engine: &crate::core_data_structures::ResolvedWineEngine,
     slice_of_verified_mount_specifications: &[MountSpecification],
 ) -> Result<(), String> {
     use crate::core_data_structures::WineEngineAccessPolicy;
 
-    let sandbox_home = fs_absolute_path_secure(
+    let path_buf_representing_canonicalized_physical_sandbox_home_directory = fs_absolute_path_secure(
         &sandbox_context_representing_runtime_environment
             .path_buf_representing_sandbox_home_directory,
     );
 
-    let virtual_home =
+    let path_buf_representing_virtual_home_directory_inside_sandbox =
         &sandbox_context_representing_runtime_environment
             .path_buf_representing_host_home_directory;
 
     // 物理主目标必须继续指向原始宿主执行文件。
-    if let Some(expected_host_target) =
+    if let Some(path_buf_representing_expected_host_primary_target_executable) =
         &primary_target_execution_plan_representing_resolved_sandbox_paths
             .option_representing_host_absolute_path_to_primary_target_executable
     {
-        let required_readonly_state =
+        let option_representing_required_primary_target_readonly_state =
             primary_target_execution_plan_representing_resolved_sandbox_paths
                 .option_representing_automatic_mount_specification_for_primary_target
                 .as_ref()
-                .and_then(|mount_specification| {
-                    if mount_specification
+                .and_then(|mount_specification_representing_primary_target_automatic_mount| {
+                    if mount_specification_representing_primary_target_automatic_mount
                         .mount_specification_origin_representing_authorization_source
                         == MountSpecificationOrigin::PrimaryTargetEphemeralRelocation
                     {
@@ -477,14 +477,14 @@ pub fn validate_required_execution_resource_consistency(
 
         validate_required_container_path_backing(
             "Physical primary target",
-            expected_host_target,
+            path_buf_representing_expected_host_primary_target_executable,
             Path::new(
                 &primary_target_execution_plan_representing_resolved_sandbox_paths
                     .string_representing_primary_target_argument_inside_sandbox,
             ),
-            required_readonly_state,
-            &sandbox_home,
-            virtual_home,
+            option_representing_required_primary_target_readonly_state,
+            &path_buf_representing_canonicalized_physical_sandbox_home_directory,
+            path_buf_representing_virtual_home_directory_inside_sandbox,
             slice_of_verified_mount_specifications,
         )?;
     }
@@ -492,58 +492,58 @@ pub fn validate_required_execution_resource_consistency(
     // Wine 引擎入口必须保持原始来源及只读访问语义。
     validate_required_container_path_backing(
         "Wine engine executable",
-        &resolved_wine_engine.binary_path,
-        &resolved_wine_engine.binary_path,
+        &resolved_wine_engine_representing_selected_execution_engine.path_buf_representing_canonicalized_wine_engine_executable,
+        &resolved_wine_engine_representing_selected_execution_engine.path_buf_representing_canonicalized_wine_engine_executable,
         Some(true),
-        &sandbox_home,
-        virtual_home,
+        &path_buf_representing_canonicalized_physical_sandbox_home_directory,
+        path_buf_representing_virtual_home_directory_inside_sandbox,
         slice_of_verified_mount_specifications,
     )?;
 
     // 已识别的独立 Runner 作为完整只读运行环境进行保护。
-    if let WineEngineAccessPolicy::RunnerDirectory(runner_root) =
-        &resolved_wine_engine.access_policy
+    if let WineEngineAccessPolicy::RunnerDirectory(path_buf_representing_authorized_wine_runner_root_directory) =
+        &resolved_wine_engine_representing_selected_execution_engine.wine_engine_access_policy_representing_automatic_filesystem_authorization
     {
         validate_required_directory_mount_consistency(
             "Wine Runner directory",
-            runner_root,
-            runner_root,
+            path_buf_representing_authorized_wine_runner_root_directory,
+            path_buf_representing_authorized_wine_runner_root_directory,
             true,
-            &sandbox_home,
-            virtual_home,
+            &path_buf_representing_canonicalized_physical_sandbox_home_directory,
+            path_buf_representing_virtual_home_directory_inside_sandbox,
             slice_of_verified_mount_specifications,
         )?;
     }
 
     // WINEPREFIX 必须维持持久化来源及可写访问语义。
-    let configured_wine_prefix =
+    let string_representing_configured_wine_prefix =
         sandbox_context_representing_runtime_environment
             .configuration_pyramid_representing_all_layers
             .resolve_configuration_value("WINEPREFIX", "");
 
-    let expected_host_wine_prefix =
-        if configured_wine_prefix.is_empty() {
-            sandbox_home.join(".wine")
+    let path_buf_representing_expected_host_wine_prefix_directory =
+        if string_representing_configured_wine_prefix.is_empty() {
+            path_buf_representing_canonicalized_physical_sandbox_home_directory.join(".wine")
         } else {
-            fs_absolute_path_secure(Path::new(&configured_wine_prefix))
+            fs_absolute_path_secure(Path::new(&string_representing_configured_wine_prefix))
         };
 
-    let container_wine_prefix =
-        if let Ok(relative_subpath) =
-            expected_host_wine_prefix.strip_prefix(&sandbox_home)
+    let path_buf_representing_wine_prefix_directory_inside_sandbox =
+        if let Ok(path_slice_representing_wine_prefix_subpath_within_physical_sandbox_home) =
+            path_buf_representing_expected_host_wine_prefix_directory.strip_prefix(&path_buf_representing_canonicalized_physical_sandbox_home_directory)
         {
-            virtual_home.join(relative_subpath)
+            path_buf_representing_virtual_home_directory_inside_sandbox.join(path_slice_representing_wine_prefix_subpath_within_physical_sandbox_home)
         } else {
-            expected_host_wine_prefix.clone()
+            path_buf_representing_expected_host_wine_prefix_directory.clone()
         };
 
     validate_required_directory_mount_consistency(
         "WINEPREFIX",
-        &expected_host_wine_prefix,
-        &container_wine_prefix,
+        &path_buf_representing_expected_host_wine_prefix_directory,
+        &path_buf_representing_wine_prefix_directory_inside_sandbox,
         false,
-        &sandbox_home,
-        virtual_home,
+        &path_buf_representing_canonicalized_physical_sandbox_home_directory,
+        path_buf_representing_virtual_home_directory_inside_sandbox,
         slice_of_verified_mount_specifications,
     )?;
 
@@ -555,40 +555,40 @@ pub fn validate_required_execution_resource_consistency(
 /// 所有正向投影候选路径均须通过反向来源一致性验证。
 fn resolve_secondary_resource_path_inside_sandbox(
     path_slice_representing_canonicalized_host_resource_file: &Path,
-    path_slice_representing_canonicalized_sandbox_home: &Path,
+    path_slice_representing_canonicalized_physical_sandbox_home_directory: &Path,
     path_slice_representing_virtual_home_directory_inside_sandbox: &Path,
     slice_of_verified_mount_specifications: &[MountSpecification],
 ) -> Option<std::path::PathBuf> {
     let determine_if_candidate_path_preserves_original_resource =
-        |candidate_path: &Path| {
+        |path_slice_representing_candidate_resource_path_inside_sandbox: &Path| {
             resolve_effective_container_path_backing(
-                candidate_path,
-                path_slice_representing_canonicalized_sandbox_home,
+                path_slice_representing_candidate_resource_path_inside_sandbox,
+                path_slice_representing_canonicalized_physical_sandbox_home_directory,
                 path_slice_representing_virtual_home_directory_inside_sandbox,
                 slice_of_verified_mount_specifications,
             )
-            .is_some_and(|resolved_backing| {
-                resolved_backing
+            .is_some_and(|resolved_container_path_backing_representing_effective_host_mapping| {
+                resolved_container_path_backing_representing_effective_host_mapping
                     .path_buf_representing_effective_host_source
                     == path_slice_representing_canonicalized_host_resource_file
             })
         };
 
     // 优先保留持久化 HOME 中资源的自然访问路径。
-    if let Ok(relative_subpath) =
+    if let Ok(path_slice_representing_relative_resource_subpath) =
         path_slice_representing_canonicalized_host_resource_file
             .strip_prefix(
-                path_slice_representing_canonicalized_sandbox_home,
+                path_slice_representing_canonicalized_physical_sandbox_home_directory,
             )
     {
-        let candidate_path =
+        let path_buf_representing_candidate_resource_path_inside_sandbox =
             path_slice_representing_virtual_home_directory_inside_sandbox
-                .join(relative_subpath);
+                .join(path_slice_representing_relative_resource_subpath);
 
         if determine_if_candidate_path_preserves_original_resource(
-            &candidate_path,
+            &path_buf_representing_candidate_resource_path_inside_sandbox,
         ) {
-            return Some(candidate_path);
+            return Some(path_buf_representing_candidate_resource_path_inside_sandbox);
         }
     }
 
@@ -603,37 +603,37 @@ fn resolve_secondary_resource_path_inside_sandbox(
     }
 
     // 原始路径不可用时，从所有已验证挂载中寻找其他有效映射。
-    for mount_specification in
+    for mount_specification_representing_candidate_secondary_resource_mapping in
         slice_of_verified_mount_specifications.iter().rev()
     {
-        let host_mount_source =
-            &mount_specification.path_buf_representing_host_source;
+        let path_buf_representing_host_mount_source =
+            &mount_specification_representing_candidate_secondary_resource_mapping.path_buf_representing_host_source;
 
-        let container_mount_destination =
-            &mount_specification.path_buf_representing_container_destination;
+        let path_buf_representing_container_mount_destination =
+            &mount_specification_representing_candidate_secondary_resource_mapping.path_buf_representing_container_destination;
 
-        let Ok(relative_subpath) =
+        let Ok(path_slice_representing_relative_resource_subpath) =
             path_slice_representing_canonicalized_host_resource_file
-                .strip_prefix(host_mount_source)
+                .strip_prefix(path_buf_representing_host_mount_source)
         else {
             continue;
         };
 
-        let candidate_path =
-            if relative_subpath.as_os_str().is_empty() {
-                container_mount_destination.clone()
+        let path_buf_representing_candidate_resource_path_inside_sandbox =
+            if path_slice_representing_relative_resource_subpath.as_os_str().is_empty() {
+                path_buf_representing_container_mount_destination.clone()
             } else {
-                if !host_mount_source.is_dir() {
+                if !path_buf_representing_host_mount_source.is_dir() {
                     continue;
                 }
 
-                container_mount_destination.join(relative_subpath)
+                path_buf_representing_container_mount_destination.join(path_slice_representing_relative_resource_subpath)
             };
 
         if determine_if_candidate_path_preserves_original_resource(
-            &candidate_path,
+            &path_buf_representing_candidate_resource_path_inside_sandbox,
         ) {
-            return Some(candidate_path);
+            return Some(path_buf_representing_candidate_resource_path_inside_sandbox);
         }
     }
 
@@ -649,7 +649,7 @@ fn try_project_secondary_resource_arguments_into_sandbox(
 ) -> Result<(), String> {
     use crate::core_data_structures::SecondaryResourceArgumentOrigin;
 
-    let path_buf_representing_canonicalized_sandbox_home = fs_absolute_path_secure(
+    let path_buf_representing_canonicalized_physical_sandbox_home_directory = fs_absolute_path_secure(
         &sandbox_context_representing_runtime_environment
             .path_buf_representing_sandbox_home_directory,
     );
@@ -659,14 +659,14 @@ fn try_project_secondary_resource_arguments_into_sandbox(
             .path_buf_representing_host_home_directory
             .as_path();
 
-    for discovered_secondary_resource in &target_specification_representing_validated_execution
+    for discovered_secondary_resource_representing_argument_awaiting_projection in &target_specification_representing_validated_execution
         .vector_of_discovered_secondary_resources
     {
         let option_representing_projected_resource_path =
             resolve_secondary_resource_path_inside_sandbox(
-                &discovered_secondary_resource
+                &discovered_secondary_resource_representing_argument_awaiting_projection
                     .path_buf_representing_canonicalized_host_resource_file,
-                &path_buf_representing_canonicalized_sandbox_home,
+                &path_buf_representing_canonicalized_physical_sandbox_home_directory,
                 path_slice_representing_virtual_home_directory_inside_sandbox,
                 slice_of_verified_mount_specifications,
             );
@@ -676,15 +676,15 @@ fn try_project_secondary_resource_arguments_into_sandbox(
         else {
             return Err(format!(
                 "Secondary resource has no consistent effective mount mapping. Original argument: {:?}. Expected host resource: {:?}.",
-                discovered_secondary_resource
+                discovered_secondary_resource_representing_argument_awaiting_projection
                     .string_representing_original_resource_argument,
-                discovered_secondary_resource
+                discovered_secondary_resource_representing_argument_awaiting_projection
                     .path_buf_representing_canonicalized_host_resource_file,
             ));
         };
 
         let vector_of_strings_representing_selected_argument_collection =
-            match discovered_secondary_resource
+            match discovered_secondary_resource_representing_argument_awaiting_projection
                 .secondary_resource_argument_origin_representing_argument_collection
             {
                 SecondaryResourceArgumentOrigin::LauncherPrefixArgument => {
@@ -700,7 +700,7 @@ fn try_project_secondary_resource_arguments_into_sandbox(
 
         let option_representing_mutable_original_argument =
             vector_of_strings_representing_selected_argument_collection.get_mut(
-                discovered_secondary_resource
+                discovered_secondary_resource_representing_argument_awaiting_projection
                     .unsigned_integer_representing_argument_index_within_collection,
             );
 
@@ -714,7 +714,7 @@ fn try_project_secondary_resource_arguments_into_sandbox(
 
         // 防止参数结构发生意外变化后错误改写其他参数。
         if string_representing_mutable_original_argument.as_str()
-            != discovered_secondary_resource
+            != discovered_secondary_resource_representing_argument_awaiting_projection
                 .string_representing_original_resource_argument
                 .as_str()
         {
@@ -738,7 +738,7 @@ pub fn project_secondary_resource_arguments_into_sandbox(
     target_specification_representing_validated_execution: &mut TargetSpecification,
     slice_of_verified_mount_specifications: &[MountSpecification],
 ) {
-    if let Err(error) =
+    if let Err(string_representing_secondary_resource_projection_error) =
         try_project_secondary_resource_arguments_into_sandbox(
             sandbox_context_representing_runtime_environment,
             target_specification_representing_validated_execution,
@@ -747,7 +747,7 @@ pub fn project_secondary_resource_arguments_into_sandbox(
     {
         eprintln!(
             "[bwrap-winer] SECURITY BLOCK: {}",
-            error,
+            string_representing_secondary_resource_projection_error,
         );
         std::process::exit(1);
     }
