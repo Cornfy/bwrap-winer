@@ -59,9 +59,9 @@ parameters through the host environment or global configuration.
 | `WINER_ID` | Auto-Hash | Explicit override for the unique sandbox identifier. |
 | `WINER_DATA_ROOT` | XDG default | Alternative root directory path for sandboxes storage. |
 | `WINER_NET` | `1` | Network access control: '1' (shared, default) or '0' (disconnected). |
-| `WINER_SHARE_PID` | `1` | PID namespace sharing: '1' (shared, default) or '0' (strict process isolation). |
-| `WINER_IPC` | `1` | IPC namespace sharing: '1' (shared, default) or '0' (isolated with performance warning). |
-| `WINER_DEV` | `1` | Input hardware pass-through: '1' (full /dev bind, default) or '0' (DRI & NVIDIA only). |
+| `WINER_SHARE_PID` | `1` | PID namespace sharing: '1' (shared, default) or '0' (isolated PID namespace). |
+| `WINER_IPC` | `1` | IPC namespace sharing: '1' (shared, default) or '0' (isolated IPC namespace). |
+| `WINER_DEV` | `1` | Input hardware pass-through: '1' (full /dev bind, default) or '0' (basic devices and GPU access). |
 | `WINER_DESKTOP` | Empty | Virtual desktop resolution wrapper (e.g., '1920x1080', '1280x720', default: disabled). |
 | `WINER_PENETRATE` | `0` | Automatic filesystem penetration depth: '0' (file-only, ephemeral execution for external primary targets), '1' (parent), or 'n' (up to n parent levels, subject to safety restrictions). Invalid values fall back to '0'. |
 | `WINER_GAMEMODE` | `0` | GameMode high-performance wrapping: '1' (enable gamemoderun) or '0' (disabled, default). |
@@ -311,6 +311,20 @@ WINER_ID=test \
 bwrap-winer --list
 ```
 
+### 5. Query the backend version
+
+```bash
+bwrap-winer --version
+```
+
+Prints the compiled package version in a single line without initializing
+the sandbox, resolving a Wine engine, or invoking Bubblewrap.
+
+The version is derived from `Cargo.toml` at compile time.
+The standalone `--version` invocation is a management query;
+version arguments supplied after an application entry remain application
+arguments.
+
 ---
 
 ## 🛠️ Build Guide
@@ -337,7 +351,7 @@ A GNU `Makefile` is provided to automate compilation, environment setup, and cro
 | `make build` | Compiles the native release binary and places it under `./bin/bwrap-winer`. |
 | `make run` | Compiles and immediately executes the local binary with the `--help` flag. |
 | `make release` | Cross-compiles statically-linked musl binaries for both AMD64 and ARM64 into `./builds/`. |
-| `make clean` | Cleans up cargo caches, `./bin/`, and `./builds/` build directories. |
+| `make clean` | Cleans up Makefile-managed Cargo build artifacts, `./bin/`, and `./builds/` build directories. |
 | `make help` | Displays the help menu with all available targets. |
 
 ---

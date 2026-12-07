@@ -33,7 +33,7 @@ WINER_EXE_PATH = "/mnt/Games/some-game/game.exe"
 
 # [Performance & Optimizations]
 # High-Performance Wrapper: 
-# "1" - Prepends 'gamemoderun' to lock high-performance profiles (requires Feral GameMode).
+# "1" - Wraps execution with 'gamemoderun' (requires Feral GameMode).
 # "0" - Disabled (default).
 WINER_GAMEMODE = "1"
 

@@ -1,4 +1,7 @@
-use crate::core_data_structures::PrimaryTargetExecutionPlan;
+use crate::core_data_structures::{
+    PrimaryTargetExecutionPlan,
+    STRING_SLICE_REPRESENTING_COMPILED_PACKAGE_VERSION,
+};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 
@@ -10,7 +13,10 @@ use crate::file_system_utilities::fs_absolute_path_secure;
 // ==========================================
 
 pub fn print_bwrap_winer_help_information() {
-    println!("🛠  bwrap-winer - Zero-Flags Transparent Wine Sandbox Proxy");
+    println!(
+        "🛠  bwrap-winer {} - Zero-Flags Transparent Wine Sandbox Proxy",
+        STRING_SLICE_REPRESENTING_COMPILED_PACKAGE_VERSION,
+    );
     println!("==========================================================================");
     println!("A lightweight, zero-flag Unix-style sandbox proxy utilizing bubblewrap.");
     println!();
@@ -20,14 +26,15 @@ pub fn print_bwrap_winer_help_information() {
     println!("    bwrap-winer /path/to/wine PROGRAM [ARGUMENTS...]");
     println!("    WINER_ID=my_custom_sandbox_id bwrap-winer");
     println!("    bwrap-winer --list");
+    println!("    bwrap-winer --version");
     println!("    bwrap-winer -h | --help");
     println!();
     println!("CONFIGURATION PYRAMID PRIORITY (Highest to Lowest):");
     println!("    [1] Environment Variables                          (Ephemeral instant override)");
-    println!("    [2] Sandbox Runtime Meta (winer_meta.toml)         (Runtime auto-generated states in XDG_DATA_HOME)");
+    println!("    [2] Sandbox Runtime Meta (winer_meta.toml)         (Sandbox-local configuration overrides)");
     println!("    [3] User Sandbox Config (IDs/[WINER_ID].toml)      (Dotfiles-friendly profiles in XDG_CONFIG_HOME)");
     println!("    [4] Global User Config (config.toml)               (Global engineering configuration)");
-    println!("    [5] Hardcoded default values                       (System-wide fallback security)");
+    println!("    [5] Hardcoded default values                       (Built-in configuration defaults)");
     println!();
     println!("COMPLIANT PATHS (XDG BASE DIRECTORY SPECIFICATION):");
     println!("    Global Config  $XDG_CONFIG_HOME/bwrap-winer/config.toml             (Default: ~/.config/...)");
@@ -39,19 +46,42 @@ pub fn print_bwrap_winer_help_information() {
     println!("    WINER_EXE_PATH   Configured execution entry when no positional arguments are supplied.");
     println!("    WINER_EXE_ARGS   Arguments to pass to the target executable.");
     println!("    WINER_EXE_PRE    Configured launcher prefix command chain (e.g., '~/patch/patcher.exe').");
-    println!("    WINER_WINE_PATH  Custom Wine binary path to use instead of system 'wine'.");
-    println!("    WINER_ID         Explicit override for the unique sandbox identifier.");
-    println!("    WINER_DATA_ROOT  Alternative root directory path for sandboxes storage.");
+    println!("    WINER_WINE_PATH  Wine executable path or command name, default: 'wine'.");
+    println!("    WINER_ID         Early sandbox identifier selection via environment or global configuration.");
+    println!("    WINER_DATA_ROOT  Early sandbox storage root selection via environment or global configuration.");
     println!("    WINER_NET        Network access control: '1' (shared, default) or '0' (disconnected).");
-    println!("    WINER_SHARE_PID  PID namespace sharing: '1' (shared, default) or '0' (strict process isolation).");
-    println!("    WINER_IPC        IPC namespace sharing: '1' (shared, default) or '0' (isolated with performance warning).");
-    println!("    WINER_DEV        Input hardware pass-through: '1' (full /dev bind, default) or '0' (DRI & NVIDIA only).");
+    println!("    WINER_SHARE_PID  PID namespace sharing: '1' (shared, default) or '0' (isolated PID namespace).");
+    println!("    WINER_IPC        IPC namespace sharing: '1' (shared, default) or '0' (isolated IPC namespace).");
+    println!("    WINER_DEV        Input hardware pass-through: '1' (full /dev bind, default) or '0' (basic devices and GPU access).");
     println!("    WINER_DESKTOP    Virtual desktop resolution wrapper (e.g., '1920x1080', '1280x720', default: disabled).");
     println!("    WINER_PENETRATE  Automatic filesystem penetration: '0' (ephemeral file-only execution, default), '1' (parent), or 'n' (up to n parent levels).");
     println!("    WINER_GAMEMODE   GameMode high-performance wrapping: '1' (enable gamemoderun) or '0' (disabled, default).");
     println!("    WINER_BIND       Comma-separated read-write paths to mount (e.g., /host_dir:/sandbox_dir).");
     println!("    WINER_RO_BIND    Comma-separated read-only paths to mount (e.g., /host_dir:/sandbox_dir).");
     println!("    WINEPREFIX       Specific Host Wine prefix to automatically pass-through and heal.");
+}
+
+/// 仅识别独立调用的版本查询，不扫描应用程序的执行参数。
+fn is_standalone_version_query(
+    slice_of_strings_representing_command_line_arguments: &[String],
+) -> bool {
+    slice_of_strings_representing_command_line_arguments.len() == 1
+        && slice_of_strings_representing_command_line_arguments[0] == "--version"
+}
+
+/// 在宿主环境及沙箱初始化之前完成版本查询。
+pub fn handle_version_command_if_needed(
+    slice_of_strings_representing_command_line_arguments: &[String],
+) {
+    if is_standalone_version_query(
+        slice_of_strings_representing_command_line_arguments,
+    ) {
+        println!(
+            "bwrap-winer {}",
+            STRING_SLICE_REPRESENTING_COMPILED_PACKAGE_VERSION,
+        );
+        std::process::exit(0);
+    }
 }
 
 pub fn handle_help_command_if_needed(slice_of_strings_representing_command_line_arguments: &[String]) {
@@ -425,4 +455,54 @@ pub fn assemble_bubblewrap_arguments_and_execute_process_replacement(
 
     eprintln!("[bwrap-winer] CRITICAL ERROR: Failed to execute process replacement system call (execve): {:?}", io_error_representing_failed_process_replacement);
     std::process::exit(1);
+}
+
+
+#[cfg(test)]
+mod version_query_tests {
+    use super::is_standalone_version_query;
+
+    #[test]
+    fn recognizes_standalone_version_query() {
+        assert!(is_standalone_version_query(&[
+            String::from("--version"),
+        ]));
+    }
+
+    #[test]
+    fn does_not_recognize_empty_arguments_as_version_query() {
+        assert!(!is_standalone_version_query(&[]));
+    }
+
+    #[test]
+    fn preserves_application_version_argument() {
+        assert!(!is_standalone_version_query(&[
+            String::from("game.exe"),
+            String::from("--version"),
+        ]));
+    }
+
+    #[test]
+    fn preserves_application_version_argument_with_explicit_engine() {
+        assert!(!is_standalone_version_query(&[
+            String::from("wine"),
+            String::from("game.exe"),
+            String::from("--version"),
+        ]));
+    }
+
+    #[test]
+    fn does_not_recognize_version_with_additional_arguments() {
+        assert!(!is_standalone_version_query(&[
+            String::from("--version"),
+            String::from("additional-argument"),
+        ]));
+    }
+
+    #[test]
+    fn does_not_reserve_short_version_alias() {
+        assert!(!is_standalone_version_query(&[
+            String::from("-v"),
+        ]));
+    }
 }

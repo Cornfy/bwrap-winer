@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// 由 Cargo 包元数据提供的编译期版本标识。
+pub const STRING_SLICE_REPRESENTING_COMPILED_PACKAGE_VERSION: &str =
+    env!("CARGO_PKG_VERSION");
+
 /// 沙箱内部专用于外部主目标程序零穿透执行的临时运行目录。
 /// 由独立的 /tmp tmpfs 提供存储，不属于沙箱持久化数据。
 pub const ABSOLUTE_PATH_TO_EPHEMERAL_RUNTIME_DIRECTORY_INSIDE_SANDBOX: &str =

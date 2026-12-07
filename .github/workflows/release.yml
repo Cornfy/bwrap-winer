@@ -3,7 +3,7 @@ name: Release Static Binaries
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
 
 permissions:
   contents: write
@@ -12,35 +12,136 @@ jobs:
   build-and-release:
     name: Build Static Release
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Release Tag
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_TAG="$GITHUB_REF_NAME"
+          PACKAGE_VERSION=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+
+          if [[ -z "$PACKAGE_VERSION" ]]; then
+            echo "ERROR: Unable to determine Cargo package version."
+            exit 1
+          fi
+
+          if [[ "$RELEASE_TAG" != "v$PACKAGE_VERSION" ]]; then
+            echo "ERROR: Git tag does not match Cargo package version."
+            exit 1
+          fi
+
+          if [[ "$(git cat-file -t "refs/tags/$RELEASE_TAG")" != "tag" ]]; then
+            echo "ERROR: Release requires an annotated Git tag."
+            exit 1
+          fi
+
+          git for-each-ref --format="%(contents)" "refs/tags/$RELEASE_TAG" > changelog.md
+
+          if ! grep -q "[^[:space:]]" changelog.md; then
+            echo "ERROR: Annotated release tag has no release notes."
+            exit 1
+          fi
+
+          echo "Validated release version: $PACKAGE_VERSION"
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 
+      - name: Run Backend Unit Tests
+        run: cargo test --release --locked
+
       - name: Build Static Binaries via Makefile
         run: make release
 
-      - name: Calculate Checksums
-        id: checksums
+      - name: Validate Release Binaries
+        shell: bash
         run: |
-          echo "## Changelog" > changelog.md
-          echo "This release contains statically compiled binaries compiled via rust-lld." >> changelog.md
-          echo "" >> changelog.md
-          echo "### SHA256 Checksums" >> changelog.md
-          echo "\`\`\`" >> changelog.md
-          sha256sum builds/* | sed 's|builds/||' >> changelog.md
-          echo "\`\`\`" >> changelog.md
+          set -euo pipefail
+
+          PACKAGE_VERSION=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+
+          AMD64_BINARY="builds/bwrap-winer_linux_amd64"
+          ARM64_BINARY="builds/bwrap-winer_linux_arm64"
+
+          test -x "$AMD64_BINARY"
+          test -x "$ARM64_BINARY"
+
+          file "$AMD64_BINARY" "$ARM64_BINARY"
+
+          readelf -h "$AMD64_BINARY" | grep -E "Machine:.*X86-64"
+          readelf -h "$ARM64_BINARY" | grep -E "Machine:.*AArch64"
+
+          for RELEASE_BINARY in "$AMD64_BINARY" "$ARM64_BINARY"; do
+            readelf -lW "$RELEASE_BINARY" > program-headers.txt
+            readelf -dW "$RELEASE_BINARY" > dynamic-section.txt
+
+            if grep -q "INTERP" program-headers.txt; then
+              echo "ERROR: Dynamic interpreter found in $RELEASE_BINARY"
+              exit 1
+            fi
+
+            if grep -q "(NEEDED)" dynamic-section.txt; then
+              echo "ERROR: Dynamic library dependency found in $RELEASE_BINARY"
+              exit 1
+            fi
+          done
+
+          ACTUAL_VERSION=$(env -i "./$AMD64_BINARY" --version)
+
+          if [[ "$ACTUAL_VERSION" != "bwrap-winer $PACKAGE_VERSION" ]]; then
+            echo "ERROR: Compiled binary version mismatch."
+            exit 1
+          fi
+
+          echo "Validated static release binaries."
+
+      - name: Calculate Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          (
+            cd builds
+            sha256sum bwrap-winer_linux_amd64 bwrap-winer_linux_arm64 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          {
+            echo ""
+            echo "### SHA256 Checksums"
+            echo ""
+            echo '```'
+            cat builds/SHA256SUMS
+            echo '```'
+          } >> changelog.md
+
+          while IFS= read -r CHECKSUM_LINE; do
+            if ! grep -Fxq -- "$CHECKSUM_LINE" changelog.md; then
+              echo "ERROR: Release body is missing a checksum entry."
+              exit 1
+            fi
+          done < builds/SHA256SUMS
+
+          echo "Validated release body checksum entries."
+
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           body_path: changelog.md
+          fail_on_unmatched_files: true
           files: |
             builds/bwrap-winer_linux_amd64
             builds/bwrap-winer_linux_arm64
+            builds/SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

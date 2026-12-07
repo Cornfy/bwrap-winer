@@ -19,11 +19,19 @@
 # PART 1: bwrap-winer Dedicated Sandbox Parameters
 # =====================================================================
 
-# [General Sandbox Settings]
+# [Early Sandbox Selection Parameters]
+# WINER_ID and WINER_DATA_ROOT are resolved before sandbox-specific
+# configuration layers are loaded.
+# Set them through the host environment or this global configuration.
+
+# Explicit override for automatic sandbox identity selection.
+; WINER_ID = "my_custom_sandbox_id"
+
 # Host directory where persistent sandbox directories will be stored.
 # If omitted, it defaults to: ~/.local/share/bwrap-winer/sandboxes
 ; WINER_DATA_ROOT = "~/.local/share/bwrap-winer/sandboxes"
 
+# [General Sandbox Settings]
 # Wine executable path or command name resolved through the host PATH.
 # Recognized independent Wine runners are automatically mounted read-only,
 # with automatic library path discovery.
@@ -33,27 +41,27 @@
 
 # Network Isolation: 
 # "1" - Shares the host network (default, convenient for online games).
-# "0" - Disconnects the network entirely for isolated secure execution.
+# "0" - Uses an isolated network namespace.
 WINER_NET = "1"
 
 # PID Isolation:
 # "1" - Shares the host process tree (default).
-# "0" - Strict process isolation (prevents Windows apps from scanning Linux processes).
+# "0" - Uses an isolated PID namespace.
 WINER_SHARE_PID = "1"
 
 # IPC Isolation:
-# "1" - Shares IPC namespace (default, guarantees full GPU rendering framerates).
-# "0" - Isolates IPC (safer, but Vulkan or 3D hardware acceleration may break).
+# "1" - Shares the host IPC namespace (default).
+# "0" - Uses an isolated IPC namespace; compatibility may be affected.
 WINER_IPC = "1"
 
 # Hardware Device Passthrough:
 # "1" - Exposes full /dev (default, supports gamepads, media keys, peripherals).
-# "0" - Minimal exposure (only retains NVIDIA/DRI graphics rendering nodes).
+# "0" - Uses basic sandbox devices with additional GPU device access.
 WINER_DEV = "1"
 
 # [Performance & Optimizations]
 # High-Performance Wrapper: 
-# "1" - Prepends 'gamemoderun' to lock high-performance profiles (requires Feral GameMode).
+# "1" - Wraps execution with 'gamemoderun' (requires Feral GameMode).
 # "0" - Disabled (default).
 WINER_GAMEMODE = "0"
 
@@ -66,10 +74,6 @@ WINER_GAMEMODE = "0"
 #    'IDs/[WINER_ID].toml' profiles rather than the global configuration.
 
 # [Target Application, Launcher Prefixes & Arguments]
-# Explicit override for the unique sandbox identifier.
-# Defaults to a short hash computed from the EXE path or WINEPREFIX.
-; WINER_ID = "my_custom_sandbox_id"
-
 # Configured launcher prefix commands, split on whitespace.
 ; WINER_EXE_PRE = "~/patch/patcher.exe"
 

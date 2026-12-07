@@ -28,6 +28,7 @@ use sandbox_mount_pipeline::{
 use process_execution_builder::{
     assemble_bubblewrap_arguments_and_execute_process_replacement,
     handle_help_command_if_needed,
+    handle_version_command_if_needed,
     handle_list_command_if_needed,
 };
 
@@ -35,7 +36,9 @@ fn main() {
     // 1. 获取用户从命令行输入的原始参数切片
     let vector_of_strings_representing_command_line_arguments: Vec<String> = std::env::args().skip(1).collect();
 
-    // 2. 基础命令行短路命令拦截 (Help & List)
+    // 2. 基础命令行短路命令拦截 (Version & Help)
+    handle_version_command_if_needed(&vector_of_strings_representing_command_line_arguments);
+
     handle_help_command_if_needed(&vector_of_strings_representing_command_line_arguments);
 
     // 3. 解析宿主环境与配置存储基础路径
