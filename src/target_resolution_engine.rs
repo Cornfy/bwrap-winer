@@ -228,6 +228,47 @@ struct IntermediateScannedArgumentsCollection {
     boolean_flag_indicating_primary_target_found: bool,
 }
 
+/// 锚定 CLI 首参数为执行入口，其余参数仅参与资源发现。
+/// 物理探测不得改变原始参数顺序或推导启动器前缀。
+fn collect_cli_target_and_arguments(
+    collection: &mut IntermediateScannedArgumentsCollection,
+    raw_arguments: Vec<String>,
+    active_engine_bin_dir: Option<&Path>,
+) {
+    let mut arguments = raw_arguments.into_iter();
+
+    let Some(primary_target) = arguments.next() else {
+        return;
+    };
+
+    if let Some(physical_path) =
+        probe_host_physical_entity(&primary_target, active_engine_bin_dir)
+    {
+        collection.boolean_flag_indicating_primary_target_found = true;
+        collection.option_representing_absolute_path_to_primary_target_executable =
+            Some(physical_path);
+    }
+
+    collection.option_representing_primary_target_raw_input =
+        Some(primary_target);
+
+    for argument in arguments {
+        if let Some(physical_path) =
+            probe_host_physical_entity(&argument, active_engine_bin_dir)
+        {
+            if let Some(parent) = physical_path.parent() {
+                collection
+                    .vector_of_path_bufs_representing_secondary_penetration_mount_sources
+                    .push(parent.to_path_buf());
+            }
+        }
+
+        collection
+            .vector_of_strings_representing_remaining_cli_arguments
+            .push(argument);
+    }
+}
+
 /// 子步骤 3.1：执行多参数物理探针扫描，基于模式严格互斥原则处理 CLI 与 TOML
 fn scan_and_collect_physical_entities_and_prefixes(
     vector_of_strings_representing_raw_target_and_arguments: Vec<String>,
@@ -264,25 +305,12 @@ fn scan_and_collect_physical_entities_and_prefixes(
             eprintln!("[bwrap-winer] NOTICE: Positional CLI arguments detected. Bypassing profile target configurations (WINER_EXE_PATH / WINER_EXE_PRE / WINER_EXE_ARGS) for this session.");
         }
 
-        // 扫描器核心：对 CLI 参数从左到右执行探针
-        for string_representing_current_argument in vector_of_strings_representing_raw_target_and_arguments.into_iter() {
-            if !collection.boolean_flag_indicating_primary_target_found {
-                if let Some(path_buf_representing_physical_absolute_path) = probe_host_physical_entity(&string_representing_current_argument, option_representing_active_engine_bin_dir) {
-                    collection.boolean_flag_indicating_primary_target_found = true;
-                    collection.option_representing_primary_target_raw_input = Some(string_representing_current_argument);
-                    collection.option_representing_absolute_path_to_primary_target_executable = Some(path_buf_representing_physical_absolute_path);
-                } else {
-                    collection.vector_of_strings_representing_launcher_prefix_commands.push(string_representing_current_argument);
-                }
-            } else {
-                collection.vector_of_strings_representing_remaining_cli_arguments.push(string_representing_current_argument.clone());
-                if let Some(path_buf_representing_secondary_physical_absolute_path) = probe_host_physical_entity(&string_representing_current_argument, option_representing_active_engine_bin_dir) {
-                    if let Some(path_slice_representing_parent) = path_buf_representing_secondary_physical_absolute_path.parent() {
-                        collection.vector_of_path_bufs_representing_secondary_penetration_mount_sources.push(path_slice_representing_parent.to_path_buf());
-                    }
-                }
-            }
-        }
+        // CLI 首参数是 Wine 执行入口，后续参数不得抢占主目标。
+        collect_cli_target_and_arguments(
+            &mut collection,
+            vector_of_strings_representing_raw_target_and_arguments,
+            option_representing_active_engine_bin_dir,
+        );
     } else {
         // =====================================================================
         // 【模式 B：纯 TOML / ENV 配置模式】
@@ -427,42 +455,11 @@ fn disambiguate_target_intent_and_build_specification(
             }
         }
     } else {
-        // 分支 4: 未发现物理主目标，结算虚拟 Wine 命令。
-        let virtual_command = if let Some(explicit_target) =
+        // Mode A 与 Mode B 均已显式锚定执行入口。
+        // 物理探测未命中时，保留原始 Wine 命令。
+        let Some(virtual_command) =
             scanned_collection.option_representing_primary_target_raw_input.clone()
-        {
-            // Mode B: 配置已经明确指定主目标。
-            // 保留独立的前缀链和目标参数，不执行 CLI 回退。
-            explicit_target
-        } else if !scanned_collection
-            .vector_of_strings_representing_launcher_prefix_commands
-            .is_empty()
-        {
-            // Mode A: 未发现任何物理主目标。
-            // 原始首个 CLI 参数作为虚拟命令，其余参数恢复为目标参数。
-            let command = scanned_collection
-                .vector_of_strings_representing_launcher_prefix_commands
-                .remove(0);
-
-            let mut remaining_args = std::mem::take(
-                &mut scanned_collection
-                    .vector_of_strings_representing_launcher_prefix_commands,
-            );
-
-            remaining_args.append(
-                &mut scanned_collection
-                    .vector_of_strings_representing_remaining_cli_arguments,
-            );
-
-            scanned_collection
-                .vector_of_strings_representing_remaining_cli_arguments =
-                remaining_args;
-
-            scanned_collection.option_representing_primary_target_raw_input =
-                Some(command.clone());
-
-            command
-        } else {
+        else {
             eprintln!(
                 "[bwrap-winer] CRITICAL ERROR: Execution pipeline failed to establish any target command."
             );
@@ -1323,11 +1320,11 @@ mod target_classification_tests {
     }
 
     #[test]
-    fn cli_virtual_target_restores_original_arguments() {
+    fn cli_virtual_target_preserves_original_arguments() {
         let target = classify(virtual_scan(
-            None,
-            &["cmd", "/c", "echo OK"],
+            Some("cmd"),
             &[],
+            &["/c", "echo OK"],
         ));
 
         assert_virtual_target(
@@ -1341,9 +1338,9 @@ mod target_classification_tests {
     #[test]
     fn cli_virtual_target_preserves_empty_and_spaced_arguments() {
         let target = classify(virtual_scan(
-            None,
-            &["cmd", "", "argument with spaces", "--option"],
+            Some("cmd"),
             &[],
+            &["", "argument with spaces", "--option"],
         ));
 
         assert_virtual_target(
@@ -1357,8 +1354,8 @@ mod target_classification_tests {
     #[test]
     fn cli_virtual_target_without_arguments() {
         let target = classify(virtual_scan(
-            None,
-            &["cmd"],
+            Some("cmd"),
+            &[],
             &[],
         ));
 
@@ -1389,9 +1386,9 @@ mod target_classification_tests {
     #[test]
     fn desktop_wraps_cli_virtual_target() {
         let mut target = classify(virtual_scan(
-            None,
-            &["cmd", "/c", "exit"],
+            Some("cmd"),
             &[],
+            &["/c", "exit"],
         ));
 
         inject_virtual_desktop_prefix_if_configured_and_safe(
@@ -1479,9 +1476,9 @@ mod target_classification_tests {
     fn explorer_target_is_not_wrapped_again() {
         for command in ["explorer", "explorer.exe", "EXPLORER.EXE"] {
             let mut target = classify(virtual_scan(
-                None,
-                &[command, "/desktop=custom,800x600"],
+                Some(command),
                 &[],
+                &["/desktop=custom,800x600"],
             ));
 
             inject_virtual_desktop_prefix_if_configured_and_safe(
@@ -1519,5 +1516,195 @@ mod target_classification_tests {
             &["explorer", "/desktop=sandbox,1280x720"],
             &[],
         );
+    }
+}
+
+#[cfg(test)]
+mod cli_target_anchoring_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            loop {
+                let root = std::env::temp_dir().join(format!(
+                    "bwrap-winer-cli-test-{}-{}",
+                    std::process::id(),
+                    NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                ));
+
+                match fs::create_dir(&root) {
+                    Ok(()) => {
+                        return Self {
+                            root: fs::canonicalize(root).unwrap(),
+                        };
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            let path = self.root.join(name);
+            fs::write(&path, b"test fixture").unwrap();
+            path
+        }
+
+        fn scan(
+            &self,
+            arguments: Vec<String>,
+        ) -> IntermediateScannedArgumentsCollection {
+            let mut scanned = IntermediateScannedArgumentsCollection {
+                option_representing_primary_target_raw_input: None,
+                option_representing_absolute_path_to_primary_target_executable:
+                    None,
+                vector_of_strings_representing_launcher_prefix_commands:
+                    Vec::new(),
+                vector_of_path_bufs_representing_secondary_penetration_mount_sources:
+                    Vec::new(),
+                vector_of_strings_representing_remaining_cli_arguments:
+                    Vec::new(),
+                boolean_flag_indicating_primary_target_found: false,
+            };
+
+            collect_cli_target_and_arguments(
+                &mut scanned,
+                arguments,
+                Some(&self.root),
+            );
+
+            scanned
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn later_physical_file_cannot_replace_virtual_entry() {
+        let f = Fixture::new();
+        let resource = f.file("resource.txt");
+        let entry = f.root.join("missing-command");
+
+        let scanned = f.scan(vec![
+            entry.to_string_lossy().into_owned(),
+            resource.to_string_lossy().into_owned(),
+        ]);
+
+        assert_eq!(
+            scanned.option_representing_primary_target_raw_input,
+            Some(entry.to_string_lossy().into_owned()),
+        );
+
+        assert!(!scanned.boolean_flag_indicating_primary_target_found);
+
+        assert!(
+            scanned
+                .option_representing_absolute_path_to_primary_target_executable
+                .is_none()
+        );
+
+        assert!(
+            scanned
+                .vector_of_strings_representing_launcher_prefix_commands
+                .is_empty()
+        );
+
+        assert_eq!(
+            scanned.vector_of_strings_representing_remaining_cli_arguments,
+            vec![resource.to_string_lossy().into_owned()],
+        );
+
+        assert_eq!(
+            scanned.vector_of_path_bufs_representing_secondary_penetration_mount_sources,
+            vec![f.root.clone()],
+        );
+    }
+
+    #[test]
+    fn first_physical_entry_remains_primary() {
+        let f = Fixture::new();
+        let patcher = f.file("patcher.exe");
+        let game = f.file("game.exe");
+
+        let scanned = f.scan(vec![
+            patcher.to_string_lossy().into_owned(),
+            game.to_string_lossy().into_owned(),
+        ]);
+
+        assert!(scanned.boolean_flag_indicating_primary_target_found);
+
+        assert_eq!(
+            scanned.option_representing_absolute_path_to_primary_target_executable,
+            Some(patcher),
+        );
+
+        assert_eq!(
+            scanned.vector_of_strings_representing_remaining_cli_arguments,
+            vec![game.to_string_lossy().into_owned()],
+        );
+
+        assert!(
+            scanned
+                .vector_of_strings_representing_launcher_prefix_commands
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn optional_engine_declaration_preserves_target_arguments() {
+        let target = vec![
+            String::from("cmd"),
+            String::from("/c"),
+            String::from("echo"),
+            String::from("OK"),
+        ];
+
+        let (engine, remaining) =
+            parse_target_executable_and_remaining_arguments_from_cli(&target);
+
+        assert_eq!(engine, None);
+        assert_eq!(remaining, target);
+
+        for entry in ["wine", "wine64", "/opt/runner/bin/wine"] {
+            let mut arguments = vec![entry.to_string()];
+            arguments.extend(target.clone());
+
+            let (engine, remaining) =
+                parse_target_executable_and_remaining_arguments_from_cli(
+                    &arguments,
+                );
+
+            assert_eq!(engine, Some(entry.to_string()));
+            assert_eq!(remaining, target);
+        }
+    }
+
+    #[test]
+    fn single_argument_is_not_consumed_as_engine() {
+        let arguments = vec![String::from("wine")];
+
+        let (engine, remaining) =
+            parse_target_executable_and_remaining_arguments_from_cli(
+                &arguments,
+            );
+
+        assert_eq!(engine, None);
+        assert_eq!(remaining, arguments);
     }
 }

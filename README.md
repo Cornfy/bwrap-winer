@@ -59,6 +59,48 @@ All keys can be declared either as host environment variables or as key-value pa
 
 ---
 
+## CLI Execution Contract
+
+```text
+bwrap-winer [WINE_ENGINE] PROGRAM [ARGUMENTS...]
+```
+
+Both invocation forms are supported:
+
+```bash
+bwrap-winer game.exe
+bwrap-winer /path/to/wine game.exe
+```
+
+The optional Wine engine declaration is recognized by the entry name
+`wine` or `wine64`. When omitted, the engine is selected through the
+configuration hierarchy.
+
+After the optional engine declaration is consumed, the first remaining
+argument is the execution entry. Subsequent arguments retain their
+original order and argument boundaries.
+
+For example:
+
+```bash
+bwrap-winer patcher.exe game.exe
+bwrap-winer cmd /c echo Hello
+```
+
+In the first example, `patcher.exe` is the execution entry and
+`game.exe` is an argument. bwrap-winer does not attempt to infer which
+application is the actual business-level main program.
+
+Physical resource discovery assists filesystem mounting but never
+promotes a subsequent argument to the execution entry.
+
+Positional CLI arguments bypass profile target settings
+(`WINER_EXE_PRE`, `WINER_EXE_PATH`, and `WINER_EXE_ARGS`).
+When no positional arguments are supplied, these configuration fields
+define the execution chain explicitly.
+
+---
+
 ## Quick Start
 
 ### 1. Basic Usage
