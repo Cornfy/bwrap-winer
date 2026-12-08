@@ -8,6 +8,10 @@
 #    Avoid these characters inside values, even when quoted.
 # 3. Configured keys not starting with "WINER_" are injected into
 #    the sandbox environment.
+# 4. Native bwrap-winer boolean settings accept only "0" (disabled)
+#    or "1" (enabled). Missing settings use their built-in defaults.
+#    Empty values and all other values are rejected if effective.
+#    This rule does not apply to third-party environment variables.
 #
 # WARNING: Shell expansion and shell-style argument parsing are not supported.
 #    Expressions such as '$HOME' are not expanded.

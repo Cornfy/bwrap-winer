@@ -59,6 +59,12 @@ pub fn print_bwrap_winer_help_information() {
     println!("    WINER_BIND       Comma-separated read-write paths to mount (e.g., /host_dir:/sandbox_dir).");
     println!("    WINER_RO_BIND    Comma-separated read-only paths to mount (e.g., /host_dir:/sandbox_dir).");
     println!("    WINEPREFIX       Specific Host Wine prefix to automatically pass-through and heal.");
+    println!();
+    println!("BOOLEAN CONFIGURATION:");
+    println!("    Native boolean settings accept only 0 (disabled) or 1 (enabled).");
+    println!("    Missing settings use their built-in defaults.");
+    println!("    Empty or otherwise invalid effective values terminate execution.");
+    println!("    Third-party environment variables are not subject to this rule.");
 }
 
 /// 仅识别独立调用的版本查询，不扫描应用程序的执行参数。

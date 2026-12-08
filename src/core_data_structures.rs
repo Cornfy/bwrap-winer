@@ -183,6 +183,38 @@ pub struct ConfigurationPyramid {
 }
 
 impl ConfigurationPyramid {
+    /// 严格结算布尔型配置字段。
+    /// 仅接受字符串 "0" 和 "1"，未配置时使用字段内置默认值。
+    /// 显式空值及其他非法值均返回错误，不静默回退或改变授权。
+    pub fn resolve_boolean_configuration_value(
+        &self,
+        string_slice_representing_variable_key: &str,
+        boolean_flag_representing_hardcoded_default_value: bool,
+    ) -> Result<bool, String> {
+        let string_slice_representing_default_boolean_value =
+            if boolean_flag_representing_hardcoded_default_value {
+                "1"
+            } else {
+                "0"
+            };
+
+        let string_representing_resolved_boolean_configuration_value =
+            self.resolve_configuration_value(
+                string_slice_representing_variable_key,
+                string_slice_representing_default_boolean_value,
+            );
+
+        match string_representing_resolved_boolean_configuration_value.as_str() {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            _ => Err(format!(
+                "Invalid boolean configuration {}={:?}. Expected 0 (disabled) or 1 (enabled).",
+                string_slice_representing_variable_key,
+                string_representing_resolved_boolean_configuration_value,
+            )),
+        }
+    }
+
     /// 统一结算自动文件系统穿透深度。
     /// 未配置或配置值无效时，采用最小自动访问授权。
     pub fn resolve_automatic_filesystem_penetration_depth(&self) -> usize {
@@ -324,5 +356,202 @@ mod automatic_filesystem_penetration_depth_tests {
             resolve_depth(Some("999999999999999999999999999999999999999")),
             0,
         );
+    }
+}
+
+
+#[cfg(test)]
+mod strict_boolean_configuration_tests {
+    use super::*;
+
+    const CONFIGURATION_KEY: &str = "WINER_TEST_BOOLEAN";
+
+    fn create_configuration_pyramid_with_optional_boolean_value(
+        option_representing_configured_boolean_value: Option<&str>,
+    ) -> ConfigurationPyramid {
+        let mut hash_map_representing_merged_configuration_layers =
+            HashMap::new();
+
+        if let Some(string_slice_representing_configured_boolean_value) =
+            option_representing_configured_boolean_value
+        {
+            hash_map_representing_merged_configuration_layers.insert(
+                CONFIGURATION_KEY.to_owned(),
+                string_slice_representing_configured_boolean_value.to_owned(),
+            );
+        }
+
+        ConfigurationPyramid {
+            hash_map_representing_merged_configuration_layers,
+        }
+    }
+
+    #[test]
+    fn missing_boolean_configuration_uses_enabled_default() {
+        let configuration_pyramid =
+            create_configuration_pyramid_with_optional_boolean_value(None);
+
+        assert_eq!(
+            configuration_pyramid.resolve_boolean_configuration_value(
+                CONFIGURATION_KEY,
+                true,
+            ),
+            Ok(true),
+        );
+    }
+
+    #[test]
+    fn missing_boolean_configuration_uses_disabled_default() {
+        let configuration_pyramid =
+            create_configuration_pyramid_with_optional_boolean_value(None);
+
+        assert_eq!(
+            configuration_pyramid.resolve_boolean_configuration_value(
+                CONFIGURATION_KEY,
+                false,
+            ),
+            Ok(false),
+        );
+    }
+
+    #[test]
+    fn explicit_one_overrides_disabled_default() {
+        let configuration_pyramid =
+            create_configuration_pyramid_with_optional_boolean_value(Some("1"));
+
+        assert_eq!(
+            configuration_pyramid.resolve_boolean_configuration_value(
+                CONFIGURATION_KEY,
+                false,
+            ),
+            Ok(true),
+        );
+    }
+
+    #[test]
+    fn explicit_zero_overrides_enabled_default() {
+        let configuration_pyramid =
+            create_configuration_pyramid_with_optional_boolean_value(Some("0"));
+
+        assert_eq!(
+            configuration_pyramid.resolve_boolean_configuration_value(
+                CONFIGURATION_KEY,
+                true,
+            ),
+            Ok(false),
+        );
+    }
+
+    #[test]
+    fn explicit_empty_boolean_value_is_rejected() {
+        let configuration_pyramid =
+            create_configuration_pyramid_with_optional_boolean_value(Some(""));
+
+        for boolean_flag_representing_default_value in [true, false] {
+            assert!(
+                configuration_pyramid.resolve_boolean_configuration_value(
+                    CONFIGURATION_KEY,
+                    boolean_flag_representing_default_value,
+                ).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn textual_boolean_aliases_are_rejected() {
+        for string_slice_representing_invalid_boolean_value in [
+            "true", "false", "TRUE", "FALSE",
+            "True", "False", "yes", "no",
+            "on", "off", "enabled", "disabled",
+        ] {
+            let configuration_pyramid =
+                create_configuration_pyramid_with_optional_boolean_value(
+                    Some(string_slice_representing_invalid_boolean_value),
+                );
+
+            for boolean_flag_representing_default_value in [true, false] {
+                assert!(
+                    configuration_pyramid.resolve_boolean_configuration_value(
+                        CONFIGURATION_KEY,
+                        boolean_flag_representing_default_value,
+                    ).is_err(),
+                    "Unexpectedly accepted {:?}",
+                    string_slice_representing_invalid_boolean_value,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn noncanonical_numeric_boolean_values_are_rejected() {
+        for string_slice_representing_invalid_boolean_value in [
+            "2", "-1", "+1", "00", "01", "10",
+            "1.0", "0.0", "999",
+        ] {
+            let configuration_pyramid =
+                create_configuration_pyramid_with_optional_boolean_value(
+                    Some(string_slice_representing_invalid_boolean_value),
+                );
+
+            assert!(
+                configuration_pyramid.resolve_boolean_configuration_value(
+                    CONFIGURATION_KEY,
+                    true,
+                ).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn boolean_values_with_surrounding_whitespace_are_rejected() {
+        for string_slice_representing_invalid_boolean_value in [
+            " ", " 0", "0 ", " 1", "1 ", "\t1", "0\n",
+        ] {
+            let configuration_pyramid =
+                create_configuration_pyramid_with_optional_boolean_value(
+                    Some(string_slice_representing_invalid_boolean_value),
+                );
+
+            assert!(
+                configuration_pyramid.resolve_boolean_configuration_value(
+                    CONFIGURATION_KEY,
+                    false,
+                ).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn arbitrary_boolean_configuration_values_are_rejected() {
+        let configuration_pyramid =
+            create_configuration_pyramid_with_optional_boolean_value(
+                Some("invalid"),
+            );
+
+        assert!(
+            configuration_pyramid.resolve_boolean_configuration_value(
+                CONFIGURATION_KEY,
+                true,
+            ).is_err()
+        );
+    }
+
+    #[test]
+    fn boolean_configuration_error_identifies_key_and_value() {
+        let configuration_pyramid =
+            create_configuration_pyramid_with_optional_boolean_value(
+                Some("false"),
+            );
+
+        let string_representing_configuration_error =
+            configuration_pyramid.resolve_boolean_configuration_value(
+                CONFIGURATION_KEY,
+                true,
+            ).unwrap_err();
+
+        assert!(string_representing_configuration_error.contains(CONFIGURATION_KEY));
+        assert!(string_representing_configuration_error.contains("\"false\""));
+        assert!(string_representing_configuration_error.contains("0 (disabled)"));
+        assert!(string_representing_configuration_error.contains("1 (enabled)"));
     }
 }

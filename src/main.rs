@@ -73,16 +73,38 @@ fn main() {
     );
 
     // 7. 实例化不可变的运行时上下文 (Sandbox Context)
-    let boolean_flag_indicating_network_enabled = 
-        configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_NET", "1") != "0";
-    let boolean_flag_indicating_pid_sharing_enabled = 
-        configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_SHARE_PID", "1") != "0";
-    let boolean_flag_indicating_ipc_sharing_enabled = 
-        configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_IPC", "1") != "0";
-    let boolean_flag_indicating_full_device_passthrough_enabled = 
-        configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_DEV", "1") != "0";
-    let boolean_flag_indicating_gamemode_enabled = 
-        configuration_pyramid_representing_all_layers.resolve_configuration_value("WINER_GAMEMODE", "0") == "1";
+    // 严格结算布尔型配置；任何非法生效值均在创建沙箱目录前终止执行。
+    let closure_resolving_boolean_configuration_value_or_terminating =
+        |string_slice_representing_configuration_key: &str,
+         boolean_flag_representing_default_value: bool| {
+            configuration_pyramid_representing_all_layers
+                .resolve_boolean_configuration_value(
+                    string_slice_representing_configuration_key,
+                    boolean_flag_representing_default_value,
+                )
+                .unwrap_or_else(|string_representing_invalid_boolean_configuration_error| {
+                    eprintln!(
+                        "[bwrap-winer] CRITICAL ERROR: {}",
+                        string_representing_invalid_boolean_configuration_error,
+                    );
+                    std::process::exit(1);
+                })
+        };
+
+    let boolean_flag_indicating_network_enabled =
+        closure_resolving_boolean_configuration_value_or_terminating("WINER_NET", true);
+
+    let boolean_flag_indicating_pid_sharing_enabled =
+        closure_resolving_boolean_configuration_value_or_terminating("WINER_SHARE_PID", true);
+
+    let boolean_flag_indicating_ipc_sharing_enabled =
+        closure_resolving_boolean_configuration_value_or_terminating("WINER_IPC", true);
+
+    let boolean_flag_indicating_full_device_passthrough_enabled =
+        closure_resolving_boolean_configuration_value_or_terminating("WINER_DEV", true);
+
+    let boolean_flag_indicating_gamemode_enabled =
+        closure_resolving_boolean_configuration_value_or_terminating("WINER_GAMEMODE", false);
 
     let sandbox_context_representing_runtime_environment = SandboxContext {
         string_representing_derived_sandbox_identifier: string_representing_derived_sandbox_identifier.clone(),

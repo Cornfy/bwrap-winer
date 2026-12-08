@@ -69,6 +69,14 @@ parameters through the host environment or global configuration.
 | `WINER_RO_BIND` | Empty | Comma-separated read-only paths to mount (e.g., `/host_dir:/sandbox_dir`). |
 | `WINEPREFIX` | Empty | Specific Host Wine prefix to automatically pass-through and heal. |
 
+**Strict boolean configuration:** Native boolean settings (`WINER_NET`,
+`WINER_SHARE_PID`, `WINER_IPC`, `WINER_DEV`, and `WINER_GAMEMODE`) accept
+only `0` (disabled) or `1` (enabled). Missing settings use their built-in
+defaults. Empty strings and all other effective values, including
+`true` and `false`, cause execution to terminate with a configuration error.
+Only the effective value after configuration precedence is applied is
+validated. Third-party environment variables are not subject to this rule.
+
 ---
 
 ## CLI Execution Contract
